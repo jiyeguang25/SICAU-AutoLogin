@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Position = 0)][ValidateSet('on','off','toggle','status','set','band','repair','info')][string]$Action = 'status',
     [string]$Ssid,
     [string]$Pass,
@@ -175,6 +175,41 @@ function Show-Status {
     if ($state -eq 'On') { Show-Clients $mgr }
 }
 
+# 确保 ICS 服务就绪
+# SharedAccess (ICS) 是热点 NAT/DHCP/DNS 的核心, 但它默认是 Manual 启动。
+# 开热点时如果它还没就绪, 客户端能连上但没网 —— 这是"连得上没网络"的最常见根因。
+# 脚本以管理员身份跑时, 顺便把启动类型改成 Automatic, 一劳永逸。
+function Ensure-Ics {
+    $script:IcsDiag = ''
+    foreach ($svcName in @('SharedAccess', 'icssvc')) {
+        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if (-not $svc) { continue }
+        # 没在跑就拉起来
+        if ($svc.Status -ne 'Running') {
+            try {
+                Start-Service -Name $svcName -ErrorAction Stop
+                Start-Sleep -Seconds 2
+                $script:IcsDiag += ('; 已启动 ' + $svcName)
+            } catch {
+                $script:IcsDiag += ('; 启动 ' + $svcName + ' 失败: ' + $_.Exception.Message)
+            }
+        }
+        # 有管理员权限的话把启动类型改成 Automatic(失败不影响继续)
+        try {
+            $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $svcName
+            $cur = (Get-ItemProperty $key -Name Start -ErrorAction Stop).Start
+            if ($cur -ne 2) {
+                Set-ItemProperty $key -Name Start -Value 2 -ErrorAction Stop
+                $script:IcsDiag += ('; 已把 ' + $svcName + ' 设为自启')
+            }
+        } catch { }  # 无权限就跳过, 不影响使用
+    }
+    # ICS 刚启动时需要几秒初始化 NAT 和 DHCP
+    if ($script:IcsDiag -ne '') {
+        Start-Sleep -Seconds 3
+    }
+}
+
 switch ($Action) {
     # 输出成 key=value, 方便程序解析(不依赖系统语言)
     # 读失败时也要给出 error= 一行, 而不是一声不响 —— 否则程序那边只看到空输出，没法告诉用户为什么
@@ -203,6 +238,8 @@ switch ($Action) {
         try {
             # 开机那一刻系统的"连接配置"列表经常还没就绪(枚举为空 / 被拒), 所以这里给足 30 秒重试。
             # 以前固定只试 5 次 × 0.8 秒 = 4 秒, 开机那次必然失败, 用户看到的就是"登录后自动开启移动热点"永远开不起来。
+            # ICS 服务是热点能不能出网的关键, 先确保它就绪
+            Ensure-Ics
             $r = Get-Retry -TimeoutSec 30
             $mgr = $r.mgr
             Write-Host ('共享连接: ' + $script:MgrPick)
@@ -210,7 +247,14 @@ switch ($Action) {
                 Write-Host '热点已经是开启状态'
             } else {
                 $null = $mgr.StartTetheringAsync()
-                Start-Sleep -Seconds 3
+                # 等热点真正起来 + NAT 就绪, 而不是固定 3 秒
+                # NAT 没就绪客户端就连不上网, 这是"能连上没网络"的另一半根因
+                $deadline = (Get-Date).AddSeconds(12)
+                do {
+                    Start-Sleep -Milliseconds 800
+                    $st = ''
+                    try { $st = [string]$mgr.TetheringOperationalState } catch { }
+                } while ($st -ne 'On' -and (Get-Date) -lt $deadline)
                 Write-Host '已开启热点'
             }
             Show-Status
@@ -299,13 +343,23 @@ switch ($Action) {
         try {
             Restart-Service SharedAccess -Force -ErrorAction Stop
             Write-Host '已重启 Internet 连接共享服务'
+            # ICS 重启后需要足够时间初始化 NAT 表和 DHCP 处理器
+            # 原来只等 2 秒, 不够, 导致热点广播出去了但 NAT 还没准备好
+            Start-Sleep -Seconds 6
         } catch {
             Write-Host '跳过重启共享服务(需要管理员权限, 不影响使用)'
+            Ensure-Ics
         }
         Start-Sleep -Seconds 2
         $r3 = Get-Retry
         $null = $r3.mgr.StartTetheringAsync()
-        Start-Sleep -Seconds 4
+        # 等热点真正运行起来, 而不是固定 4 秒
+        $deadline = (Get-Date).AddSeconds(15)
+        do {
+            Start-Sleep -Milliseconds 1000
+            $st = ''
+            try { $st = [string]$r3.mgr.TetheringOperationalState } catch { }
+        } while ($st -ne 'On' -and (Get-Date) -lt $deadline)
         Write-Host '已重新开启热点'
         Show-Status
     }
