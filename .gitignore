@@ -37,3 +37,4 @@ release/
 
 # 本地备份
 *.bak-*
+build/.backup-preopt/

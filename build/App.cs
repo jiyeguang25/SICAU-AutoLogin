@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -533,7 +534,11 @@ namespace Sicau
     {
         InputBox txtUser, txtPass;
         InputBox txtHotspotSsid, txtHotspotPass;
-        TextBox txtLog;
+        RichTextBox txtLog;                                          // 用 RichTextBox 才能给搜索命中处标色
+        TextBox txtLogSearch;                                        // 日志筛选框
+        Win11Button btnExport;                                       // 导出日志
+        readonly List<string> allLogLines = new List<string>();      // 完整日志行(筛选只影响显示, 不动这份)
+        string logFilter = "";                                       // 当前筛选词
         string curHotspotSsid = "", curHotspotPass = "";
         CheckBox chkAutostart, chkAutoHotspot, chkQuietPortal, chkShow;
         Stepper numInterval, numLogKeep;
@@ -970,7 +975,7 @@ namespace Sicau
                 pnl.Controls.Add(btnProbe = MkB("检测", false, (s, e) => DoProbeAsync()));
                 pnl.Controls.Add(Gap());
                 pnl.Controls.Add(btnOpen = MkB("目录", false, (s, e) => { try { Process.Start("explorer.exe", "\"" + Core.Dir + "\""); } catch { } }));
-                pnl.Controls.Add(btnClear = MkB("清空", false, (s, e) => { txtLog.Clear(); if (lblLogEmpty != null) lblLogEmpty.Visible = true; }));
+                pnl.Controls.Add(btnClear = MkB("清空", false, (s, e) => DoClearLog()));
                 // 「复制」是为了让求助变得便宜: 以前同学出问题只能说"不好使",
                 // 现在点一下就拿到带时间戳的完整日志, 贴过来就能定位。
                 pnl.Controls.Add(btnCopyLog = MkB("复制", false, (s, e) => DoCopyLog()));
@@ -987,7 +992,7 @@ namespace Sicau
             tips.SetToolTip(btnAuth, "立即认证一次");
             tips.SetToolTip(btnProbe, "检测当前连接状态");
             tips.SetToolTip(btnOpen, "打开配置和日志所在目录");
-            tips.SetToolTip(btnClear, "清空日志显示");
+            tips.SetToolTip(btnClear, "清空日志（界面和日志文件一起清）");
             tips.SetToolTip(btnCopyLog, "复制日志全文到剪贴板（反馈问题时贴给别人）");
             tips.SetToolTip(btnInstall, "安装到其他目录");
             tips.SetToolTip(btnUninstall, "卸载开机自启与安装");
@@ -1023,19 +1028,63 @@ namespace Sicau
                 Margin = Theme.Pad(0, 0, 0, 8),
                 MinimumSize = new Size(0, Theme.Px(132))
             };
-            txtLog = new TextBox
+            // 日志区: 上面一条「筛选 + 导出」工具行, 下面是可给命中词标色的 RichTextBox
+            var logWrap = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Theme.CardSolid,
+                Margin = Padding.Empty
+            };
+            logWrap.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            logWrap.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            logWrap.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+            var searchRow = Flow(pnl =>
+            {
+                pnl.BackColor = Theme.CardSolid;
+                pnl.Margin = new Padding(0, 0, 0, 6);
+                pnl.Controls.Add(new Label
+                {
+                    Text = "筛选",
+                    Font = Fonts.Small,
+                    ForeColor = Theme.InkDim,
+                    BackColor = Theme.CardSolid,
+                    AutoSize = true,
+                    Margin = Theme.Pad(0, 0, 6, 0)
+                });
+                txtLogSearch = new TextBox
+                {
+                    Width = Theme.Px(180),
+                    Font = Fonts.UI,
+                    BackColor = Theme.FieldBg,
+                    ForeColor = Theme.Ink,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    Margin = Theme.Pad(0, 0, 8, 0)
+                };
+                txtLogSearch.TextChanged += (s, e) => { logFilter = txtLogSearch.Text.Trim(); RenderLog(); };
+                pnl.Controls.Add(txtLogSearch);
+                btnExport = MkB("导出", false, (s, e) => DoExportLog());
+                pnl.Controls.Add(btnExport);
+            });
+
+            txtLog = new RichTextBox
             {
                 Dock = DockStyle.Fill,
                 Multiline = true,
                 ReadOnly = true,
-                ScrollBars = ScrollBars.Vertical,
+                ScrollBars = RichTextBoxScrollBars.Vertical,
                 WordWrap = true,   // 关掉换行的话长行会被右边裁掉, 又没有横向滚动条 → 那半句永远看不到
                 Font = Fonts.Mono,
                 BackColor = Theme.CardSolid,
                 ForeColor = Theme.Ink,
-                BorderStyle = BorderStyle.None
+                BorderStyle = BorderStyle.None,
+                DetectUrls = false
             };
-            cardLog.Controls.Add(txtLog);
+            logWrap.Controls.Add(searchRow, 0, 0);
+            logWrap.Controls.Add(txtLog, 0, 1);
+            cardLog.Controls.Add(logWrap);
 
             // 空态: 日志框是空的（第一次装、或点了「清空」）时，直接一片空白会让人以为程序没动。
             // 用独立 Label 叠在上面，有内容就隐藏 —— 见 lblLogEmpty 字段注释。
@@ -1274,8 +1323,10 @@ namespace Sicau
                 {
                     sp.Restyle();
                 }
-                else if (c is TextBox)
+                else if (c is TextBox || c is RichTextBox)
                 {
+                    // RichTextBox 不继承 TextBox(两者都继承 TextBoxBase), 所以要单列一支,
+                    // 否则日志区在切换主题时不会被刷色。
                     c.BackColor = Theme.CardSolid;
                     c.ForeColor = Theme.Ink;
                 }
@@ -1630,39 +1681,47 @@ namespace Sicau
         /// 直接报 Access is denied), 那时候谁都开不起来; 等系统的网络管家起来就好了。
         /// 不放在热点脚本里干等, 是因为 Core.RunHotspot 有 60 秒子进程超时, 等太久会被砍掉。
         /// </summary>
+        const int hotspotMaxTries = 8;   // 8 次 × 60 秒 = 覆盖开机后 1~8 分钟
+
+        /// <summary>补试开热点一次(定时器与网络恢复事件共用), 成功则停掉补试定时器。</summary>
+        void TryStartHotspotOnce(string why)
+        {
+            if (hotspotRetryLeft <= 0) return;
+            hotspotRetryLeft--;
+            int nth = hotspotMaxTries - hotspotRetryLeft;
+            try { if (!Core.LoadCfg().AutoHotspot) { if (hotspotRetryTimer != null) hotspotRetryTimer.Stop(); return; } } catch { }
+            AppendLog(why + "补试开启移动热点(第 " + nth + "/" + hotspotMaxTries + " 次)");
+            Task.Run(() =>
+            {
+                string r = "";
+                try { r = Core.RunHotspot("on"); }
+                catch (Exception ex) { r = "热点操作失败: " + ex.Message; }
+                string one = r.Replace("\r\n", " | ").Replace("\n", " | ");
+                bool ok2 = HotspotLooksOn(r);
+                try { Core.Log("补试开热点(" + nth + "/" + hotspotMaxTries + "): " + one, ok2 ? "INFO" : "WARN"); } catch { }
+                if (ok2)
+                {
+                    try { BeginInvoke(new Action(() => { try { if (hotspotRetryTimer != null) hotspotRetryTimer.Stop(); } catch { } })); }
+                    catch { }
+                }
+            });
+        }
+
         void StartHotspotRetry()
         {
             try
             {
                 if (hotspotRetryTimer != null) { hotspotRetryTimer.Stop(); hotspotRetryTimer.Dispose(); }
-                const int maxTries = 8;          // 8 次 × 60 秒 = 覆盖开机后 1~8 分钟
-                hotspotRetryLeft = maxTries;
+                hotspotRetryLeft = hotspotMaxTries;
                 hotspotRetryTimer = new System.Windows.Forms.Timer();
                 hotspotRetryTimer.Interval = 60000;
                 hotspotRetryTimer.Tick += (s, e) =>
                 {
                     if (hotspotRetryLeft <= 0) { hotspotRetryTimer.Stop(); return; }
-                    hotspotRetryLeft--;
-                    int nth = maxTries - hotspotRetryLeft;
-                    try { if (!Core.LoadCfg().AutoHotspot) { hotspotRetryTimer.Stop(); return; } } catch { }
-                    AppendLog("补试开启移动热点(第 " + nth + "/" + maxTries + " 次)");
-                    Task.Run(() =>
-                    {
-                        string r = "";
-                        try { r = Core.RunHotspot("on"); }
-                        catch (Exception ex) { r = "热点操作失败: " + ex.Message; }
-                        string one = r.Replace("\r\n", " | ").Replace("\n", " | ");
-                        bool ok2 = HotspotLooksOn(r);
-                        try { Core.Log("补试开热点(" + nth + "/" + maxTries + "): " + one, ok2 ? "INFO" : "WARN"); } catch { }
-                        if (ok2)
-                        {
-                            try { BeginInvoke(new Action(() => { try { if (hotspotRetryTimer != null) hotspotRetryTimer.Stop(); } catch { } })); }
-                            catch { }
-                        }
-                    });
+                    TryStartHotspotOnce("定时");
                 };
                 hotspotRetryTimer.Start();
-                Core.Log("开热点补试已排上: 每 60 秒一次, 最多 " + maxTries + " 次");
+                Core.Log("开热点补试已排上: 每 60 秒一次, 最多 " + hotspotMaxTries + " 次(网络恢复时也会立刻补试)");
             }
             catch { }
         }
@@ -1709,7 +1768,18 @@ namespace Sicau
                 System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += (s, e) =>
                 {
                     if (!e.IsAvailable) return;
-                    try { BeginInvoke(new Action(() => WakeCheck("网络重新可用"))); } catch { }
+                    try
+                    {
+                        BeginInvoke(new Action(() =>
+                        {
+                            WakeCheck("网络重新可用");
+                            // 网络刚恢复时, 若开机那次热点没开成, 立刻补试一次(比等 60 秒定时器及时)。
+                            // AddressChanged 会更早, 这里用 Availability 已足够覆盖"网线插回/WiFi 连上"。
+                            if (hotspotRetryLeft > 0 && hotspotRetryTimer != null && hotspotRetryTimer.Enabled)
+                                TryStartHotspotOnce("网络恢复");
+                        }));
+                    }
+                    catch { }
                 };
                 Core.Log("已挂上睡眠恢复复检(醒来立刻认证)");
             }
@@ -2015,8 +2085,67 @@ namespace Sicau
         void AppendLog(string line)
         {
             if (InvokeRequired) { BeginInvoke(new Action(() => AppendLog(line))); return; }
-            txtLog.AppendText(line + Environment.NewLine);
+            allLogLines.Add(line);
+            RenderLog();
             if (lblLogEmpty != null && lblLogEmpty.Visible) lblLogEmpty.Visible = false;
+        }
+
+        /// <summary>按当前筛选词重画日志区: 命中的行整行高亮, 其余照常显示。</summary>
+        void RenderLog()
+        {
+            if (InvokeRequired) { BeginInvoke(new Action(RenderLog)); return; }
+            try
+            {
+                txtLog.SuspendLayout();
+                txtLog.Clear();
+                bool any = false;
+                foreach (string line in allLogLines)
+                {
+                    bool hit = logFilter.Length > 0
+                        && line.IndexOf(logFilter, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (logFilter.Length > 0 && !hit) continue;   // 有筛选词时只显示命中的行
+                    any = true;
+                    txtLog.SelectionStart = txtLog.TextLength;
+                    txtLog.SelectionLength = 0;
+                    txtLog.SelectionColor = hit ? Theme.Ok : Theme.Ink;
+                    txtLog.SelectedText = line + Environment.NewLine;
+                }
+                txtLog.SelectionColor = Theme.Ink;
+                txtLog.ResumeLayout();
+                if (lblLogEmpty != null)
+                    lblLogEmpty.Text = logFilter.Length > 0 && !any
+                        ? "没有匹配「" + logFilter + "」的日志"
+                        : "暂无记录，点「认证」开始";
+                if (lblLogEmpty != null) lblLogEmpty.Visible = !any;
+                // 筛选后滚到底部, 跟原来的"新日志在下面"一致
+                if (any) { txtLog.SelectionStart = txtLog.TextLength; txtLog.ScrollToCaret(); }
+            }
+            catch { }
+        }
+
+        /// <summary>「清空」按钮: 界面和磁盘上的日志文件一起清, 名实相符。</summary>
+        void DoClearLog()
+        {
+            bool ok = Core.ClearLog();
+            allLogLines.Clear();
+            RenderLog();
+            if (lblLogEmpty != null) lblLogEmpty.Visible = true;
+            SetStatus(ok ? "日志已清空" : "界面已清空(日志文件被占用, 下次重启生效)", ok ? Theme.Ok : Theme.InkDim);
+        }
+
+        /// <summary>导出全部日志(不受筛选影响)到一个日志文件, 用记事本打开方便搜索/保存。</summary>
+        void DoExportLog()
+        {
+            if (allLogLines.Count == 0) { SetStatus("日志是空的，没有可导出的内容", Theme.InkDim); return; }
+            try
+            {
+                string path = Path.Combine(Core.Dir,
+                    "SICAU-日志导出-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");
+                File.WriteAllLines(path, allLogLines, new UTF8Encoding(true));
+                SetStatus("日志已导出: " + path, Theme.Ok);
+                try { Process.Start("notepad.exe", "\"" + path + "\""); } catch { }
+            }
+            catch (Exception ex) { SetStatus("导出失败: " + ex.Message, Theme.Err); }
         }
 
         void SetBusy(bool b)
@@ -2260,6 +2389,24 @@ namespace Sicau
             }
         }
 
+        /// <summary>以管理员身份重开并带参数跑一次(如 --hotspot=repair)。</summary>
+        bool RelaunchAsAdminWithArgs(string args)
+        {
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(Core.ExePath(), args)
+                {
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WorkingDirectory = Core.CurrentExeDir()
+                };
+                System.Diagnostics.Process.Start(psi);
+                ExitApp();
+                return true;
+            }
+            catch { return false; }
+        }
+
         /// <summary>以管理员身份重新启动本程序（会弹 UAC）。</summary>
         void RelaunchAsAdmin()
         {
@@ -2285,10 +2432,28 @@ namespace Sicau
         }
 
         void DoRepairHotspot()
-        {            if (busy) return;
+        {
+            if (busy) return;
+            string band = SelectedBand();
+            // 修复热点核心是重启 ICS 服务、改它的启动类型, 这两样都要管理员权限。
+            // 没权限就别白跑一遍: 直接问要不要提权重开, 弹 UAC 后自动执行修复。
+            if (!Core.IsAdministrator())
+            {
+                var ask = MessageBox.Show(
+                    "修复热点要重启「Internet 连接共享」服务，需要管理员权限。\n\n" +
+                    "要以管理员身份重开并自动修复吗？（会弹 UAC 窗口）",
+                    "需要管理员权限", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (ask == DialogResult.Yes)
+                {
+                    string arg = "--hotspot=repair -Band " + band;
+                    if (!RelaunchAsAdminWithArgs(arg))
+                        MessageBox.Show("没能提权。可以右键程序图标 →「以管理员身份运行」，再点「修复热点」。",
+                            "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                return;
+            }
             SetBusy(true);
             SetStatus("正在修复热点…", Theme.InkDim);
-            string band = SelectedBand();
             Task.Run(() =>
             {
                 try
@@ -2380,9 +2545,40 @@ namespace Sicau
             {
                 try
                 {
+                    // 开热点前先做 ICS 前置自检: 「连得上但没网」十有八九是 ICS 服务没跑/没自启。
+                    // 提前把这条报出来, 用户就不必等手机连上再一头雾水。
+                    if (action == "on")
+                    {
+                        bool adm, need;
+                        string svc;
+                        if (Core.CheckHotspotIcs(out adm, out svc, out need))
+                        {
+                            AppendLog("热点前置自检: " + (adm ? "有管理员权限" : "无管理员权限")
+                                      + "; ICS 服务: " + svc);
+                            if (need)
+                                AppendLog("注意: ICS(网络共享)服务没就绪或没设自启 —— 设备可能连上热点却没网。点「修复热点」可一键处理(会弹 UAC)。");
+                        }
+                    }
                     string r = Core.RunHotspot(action);
                     foreach (var ln in r.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                         AppendLog(ln);
+
+                    // 「热点状态」不只是读配置: 再补两条诊断, 直接回答"为什么连上却没网"。
+                    // 这两项都是只读检查, 放在后台线程跑, 不卡界面。
+                    if (action == "status")
+                    {
+                        bool adm, need;
+                        string svc;
+                        if (Core.CheckHotspotIcs(out adm, out svc, out need))
+                            AppendLog("共享服务(ICS): " + svc
+                                      + (need ? "  ← 未就绪/没设自启，设备连上热点也会没网，点「修复热点」一键处理" : "  (正常)"));
+                        string detail;
+                        bool online = Core.TestOnlineDetailed(4, out detail);
+                        AppendLog("外网连通性: " + (online
+                                  ? "正常（探针 " + detail + "）"
+                                  : "不通 —— 若手机已连上热点，问题多半出在 ICS 共享或上游网络"));
+                    }
+
                     if (action == "on") SetStatus("热点已开启", Theme.Ok);
                     else if (action == "off") SetStatus("热点已关闭", Theme.InkDim);
                     else SetStatus("热点状态已读取", Theme.InkDim);

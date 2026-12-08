@@ -1,5 +1,5 @@
 param(
-    [Parameter(Position = 0)][ValidateSet('on','off','toggle','status','set','band','repair','info')][string]$Action = 'status',
+    [Parameter(Position = 0)][ValidateSet('on','off','toggle','status','set','band','repair','info','check')][string]$Action = 'status',
     [string]$Ssid,
     [string]$Pass,
     [string]$Band
@@ -181,9 +181,20 @@ function Show-Status {
 # 脚本以管理员身份跑时, 顺便把启动类型改成 Automatic, 一劳永逸。
 function Ensure-Ics {
     $script:IcsDiag = ''
+    $script:IcsNeedAdmin = $false
+    $isAdmin = $false
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $isAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { }
+    $script:IcsIsAdmin = $isAdmin
+
     foreach ($svcName in @('SharedAccess', 'icssvc')) {
         $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-        if (-not $svc) { continue }
+        if (-not $svc) {
+            $script:IcsDiag += ('; ' + $svcName + ' 服务不存在')
+            continue
+        }
         # 没在跑就拉起来
         if ($svc.Status -ne 'Running') {
             try {
@@ -192,6 +203,7 @@ function Ensure-Ics {
                 $script:IcsDiag += ('; 已启动 ' + $svcName)
             } catch {
                 $script:IcsDiag += ('; 启动 ' + $svcName + ' 失败: ' + $_.Exception.Message)
+                if (-not $isAdmin) { $script:IcsNeedAdmin = $true }
             }
         }
         # 有管理员权限的话把启动类型改成 Automatic(失败不影响继续)
@@ -199,10 +211,17 @@ function Ensure-Ics {
             $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $svcName
             $cur = (Get-ItemProperty $key -Name Start -ErrorAction Stop).Start
             if ($cur -ne 2) {
-                Set-ItemProperty $key -Name Start -Value 2 -ErrorAction Stop
-                $script:IcsDiag += ('; 已把 ' + $svcName + ' 设为自启')
+                if ($isAdmin) {
+                    Set-ItemProperty $key -Name Start -Value 2 -ErrorAction Stop
+                    $script:IcsDiag += ('; 已把 ' + $svcName + ' 设为自启')
+                } else {
+                    $script:IcsDiag += ('; ' + $svcName + ' 启动类型是 Manual, 要改成自动需管理员权限')
+                    $script:IcsNeedAdmin = $true
+                }
             }
-        } catch { }  # 无权限就跳过, 不影响使用
+        } catch {
+            if (-not $isAdmin) { $script:IcsNeedAdmin = $true }
+        }
     }
     # ICS 刚启动时需要几秒初始化 NAT 和 DHCP
     if ($script:IcsDiag -ne '') {
@@ -210,7 +229,40 @@ function Ensure-Ics {
     }
 }
 
+# 热点共享前置自检: 把"能不能正常出网"的关键条件逐条列出来, 而不是开完才说"连上没网"。
+# 输出 ics.admin / ics.needadmin / ics.services / ics.diag 四行, 程序据此显示"一键提权"引导。
+function Check-Ics {
+    $isAdmin = $false
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $isAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { }
+    Write-Host ('ics.admin=' + $(if ($isAdmin) { '1' } else { '0' }))
+    $parts = @()
+    $need = $false
+    foreach ($svcName in @('SharedAccess', 'icssvc')) {
+        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if (-not $svc) { $parts += ($svcName + '=不存在'); $need = $true; continue }
+        $parts += ($svcName + '=' + $svc.Status)
+        if ($svc.Status -ne 'Running') { $need = $true }
+        $start = '?'
+        try {
+            $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $svcName
+            $start = (Get-ItemProperty $key -Name Start -ErrorAction Stop).Start
+            $parts += ($svcName + '.start=' + $start)
+            if ($start -ne 2 -and -not $isAdmin) { $need = $true }
+        } catch { $parts += ($svcName + '.start=未知') }
+    }
+    Write-Host ('ics.services=' + ($parts -join '; '))
+    Write-Host ('ics.needadmin=' + $(if ($need) { '1' } else { '0' }))
+}
+
 switch ($Action) {
+    # 前置自检: 报告 ICS 服务状态与是否需要管理员权限, 开热点前先跑它
+    'check' {
+        try { Check-Ics } catch { Write-Host ('error=' + $_.Exception.Message) }
+    }
+
     # 输出成 key=value, 方便程序解析(不依赖系统语言)
     # 读失败时也要给出 error= 一行, 而不是一声不响 —— 否则程序那边只看到空输出，没法告诉用户为什么
     'info' {
@@ -240,6 +292,10 @@ switch ($Action) {
             # 以前固定只试 5 次 × 0.8 秒 = 4 秒, 开机那次必然失败, 用户看到的就是"登录后自动开启移动热点"永远开不起来。
             # ICS 服务是热点能不能出网的关键, 先确保它就绪
             Ensure-Ics
+            if ($script:IcsDiag) { Write-Host ('ICS: ' + $script:IcsDiag.TrimStart('; ')) }
+            if ($script:IcsNeedAdmin) {
+                Write-Host '提示: ICS 服务没就绪且需要管理员权限 —— 手机可能连得上但没网。请在主界面点「修复热点」(以管理员身份运行)。'
+            }
             $r = Get-Retry -TimeoutSec 30
             $mgr = $r.mgr
             Write-Host ('共享连接: ' + $script:MgrPick)

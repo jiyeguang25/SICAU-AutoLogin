@@ -57,7 +57,7 @@ namespace Sicau
     {
         public const string AppName = "SICAU-AutoLogin";
         /// <summary>版本号：只在「关于」和卸载列表里显示用。改版时同时改 build-win.ps1 的 $VER。</summary>
-        public const string AppVersion = "2.5";
+        public const string AppVersion = "2.6";
 
         // ---- 作者标识（用户要求在程序里带上自己的标识）----
         /// <summary>作者网名。</summary>
@@ -202,6 +202,20 @@ namespace Sicau
             if (dropped > 0) Log("日志清理: 删掉了 " + dropped + " 行超过 " + LogKeepHours + " 小时的记录");
         }
 
+        /// <summary>清空当前日志文件(「清空日志」按钮用), 返回是否成功。</summary>
+        public static bool ClearLog()
+        {
+            try
+            {
+                lock (logLock)
+                {
+                    File.WriteAllText(CurrentLogPath(), "", new UTF8Encoding(true));
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
         /// <summary>真正清理, 返回删掉的行数。认不出时间戳的行一律保留(多行消息的续行别误删)。</summary>
         public static int PruneLog(int hours)
         {
@@ -231,18 +245,41 @@ namespace Sicau
         /// </summary>
         public static bool WaitForNetwork(int seconds)
         {
+            // 事件驱动: 网卡地址一变(拿到 IP)就立刻醒来, 不再死等 300ms 轮询。
+            // 但开机时"地址已就绪"这个事件可能在我们订阅之前就发生了, 所以仍保留
+            // 短间隔兜底 —— WaitOne(250) 既是等待窗口也是兜底心跳, 两者取最快。
+            if (HasAnyIp()) { Log("网卡已就绪(启动即通)"); return true; }
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.Elapsed.TotalSeconds < seconds)
+            using (var changed = new System.Threading.ManualResetEvent(false))
             {
-                if (!string.IsNullOrEmpty(InterfaceIPv4(false)) || !string.IsNullOrEmpty(InterfaceIPv4(true)))
+                System.Net.NetworkInformation.NetworkAddressChangedEventHandler onAddr =
+                    delegate(object sender, EventArgs e) { try { changed.Set(); } catch { } };
+                System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += onAddr;
+                try
                 {
-                    Log("网卡已就绪, 等了 " + sw.ElapsedMilliseconds + " ms");
-                    return true;
+                    while (sw.Elapsed.TotalSeconds < seconds)
+                    {
+                        changed.WaitOne(250);
+                        if (HasAnyIp())
+                        {
+                            Log("网卡已就绪, 等了 " + sw.ElapsedMilliseconds + " ms");
+                            return true;
+                        }
+                        changed.Reset();
+                    }
                 }
-                System.Threading.Thread.Sleep(300);
+                finally
+                {
+                    System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= onAddr;
+                }
             }
             Log("等了 " + seconds + " 秒还没拿到网卡 IP, 直接试一次认证", "WARN");
             return false;
+        }
+
+        static bool HasAnyIp()
+        {
+            return !string.IsNullOrEmpty(InterfaceIPv4(false)) || !string.IsNullOrEmpty(InterfaceIPv4(true));
         }
 
         /// <summary>
@@ -864,7 +901,7 @@ namespace Sicau
             string mode = ConcreteMode(raw);
             if (raw != "wired" && raw != "wifi")
                 Log("连接方式: 配置里的「" + (raw.Length == 0 ? "空" : raw) + "」已取消, 本次按当前网卡用 "
-                    + ModeCn(mode) + "; 主界面点「有线 / 无线」页签可改", "WARN");
+                    + ModeCn(mode) + "; 主界面「连接方式」下拉框可改", "WARN");
 
             if (mode == "wifi")
             {
@@ -992,12 +1029,62 @@ namespace Sicau
         }
 
         // ------------------------------------------------ 联网判定
+        //
+        // 校园网未认证时网关会把所有 HTTP 请求劫持到门户登录页并回 200。
+        // 所以"HTTP 200 == 已联网"是错的——原来百度那个探针就只看了状态码,
+        // 在门户劫持下会误判成"已联网", 于是 DoAuth 直接跳过认证。
+        // 现在每个探针都做内容校验: 认出门户页特征一律当成"未通", 并给出诊断文字。
         public static bool TestOnline(int timeoutSec = 6)
         {
-            try { var r = Fetch("http://connect.rom.miui.com/generate_204", "GET", null, null, false, timeoutSec); if (r.Status == 204) return true; } catch { }
-            try { var r = Fetch("http://www.msftconnecttest.com/connecttest.txt", "GET", null, null, false, timeoutSec); if (r.Status == 200 && r.Body.Contains("Microsoft Connect Test")) return true; } catch { }
-            try { var r = Fetch("http://detectportal.firefox.com/success.txt", "GET", null, null, false, timeoutSec); if (r.Status == 200 && r.Body.Contains("success")) return true; } catch { }
-            try { var r = Fetch("https://www.baidu.com/", "GET", null, null, false, timeoutSec); if (r.Status >= 200 && r.Status < 400) return true; } catch { }
+            string detail;
+            return TestOnlineDetailed(timeoutSec, out detail);
+        }
+
+        /// <summary>同 TestOnline, 但通过 detail 返回一句诊断(写日志用)。</summary>
+        public static bool TestOnlineDetailed(int timeoutSec, out string detail)
+        {
+            // 探针1: 小米 204。真正的 204 没有正文, 门户伪造不出来; 被劫持时门户回的是 200+HTML。
+            try
+            {
+                var r = Fetch("http://connect.rom.miui.com/generate_204", "GET", null, null, false, timeoutSec);
+                if (r.Status == 204) { detail = "miui/204"; return true; }
+            }
+            catch { }
+            // 探针2: 微软 connecttest.txt, 校验正文特征。
+            try
+            {
+                var r = Fetch("http://www.msftconnecttest.com/connecttest.txt", "GET", null, null, false, timeoutSec);
+                if (r.Status == 200 && r.Body.Contains("Microsoft Connect Test")) { detail = "msft/connecttest"; return true; }
+            }
+            catch { }
+            // 探针3: firefox success.txt, 正文必须正好是 success。
+            try
+            {
+                var r = Fetch("http://detectportal.firefox.com/success.txt", "GET", null, null, false, timeoutSec);
+                if (r.Status == 200 && r.Body.Trim() == "success") { detail = "firefox/success"; return true; }
+            }
+            catch { }
+            // 探针4: 百度。只认状态码会在校园网里误判, 必须校验正文确实是百度页面。
+            try
+            {
+                var r = Fetch("https://www.baidu.com/", "GET", null, null, false, timeoutSec);
+                if (r.Status >= 200 && r.Status < 400
+                    && !LooksLikePortalPage(r.Body)
+                    && r.Body.IndexOf("baidu", StringComparison.OrdinalIgnoreCase) >= 0)
+                { detail = "baidu"; return true; }
+            }
+            catch { }
+            detail = "公网探针全部未通过(未认证或被门户劫持)";
+            return false;
+        }
+
+        /// <summary>响应体是否像校园网强制门户的登录页——被劫持的典型特征串。</summary>
+        public static bool LooksLikePortalPage(string body)
+        {
+            if (string.IsNullOrEmpty(body)) return false;
+            string[] marks = { "urlParameter", "wlanacname", "JSESSIONID", "passwd", "isRemind", "portal.do", "remInfo" };
+            foreach (var m in marks)
+                if (body.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0) return true;
             return false;
         }
 
@@ -1344,14 +1431,22 @@ namespace Sicau
                 plain = Regex.Replace(plain, "\\s+", " ").Trim();
                 if (plain.Length > 0) Log("响应摘要: " + plain.Substring(0, Math.Min(260, plain.Length)));
 
-                System.Threading.Thread.Sleep(2000);
-                if (TestOnline())
+                // 原来这里无条件 Thread.Sleep(2000): 每次认证都硬等 2 秒, 哪怕网络早就通了。
+                // 改成最多等 2 秒的轮询(每 200ms 试一次), 通了立即往下走。
+                string checkDetail;
+                for (int w = 0; w < 10; w++)
+                {
+                    if (TestOnlineDetailed(2, out checkDetail)) break;
+                    if (w < 9) System.Threading.Thread.Sleep(200);
+                }
+                if (TestOnlineDetailed(2, out checkDetail))
                 {
                     o.Ok = true;
                     o.Message = attempt == 1 ? "认证成功, 网络已连通" : "认证成功(已将其他设备切换下线)";
-                    Log(o.Message);
+                    Log(o.Message + " [" + checkDetail + "]");
                     return o;
                 }
+                Log("提交后网络仍未通: " + checkDetail, "WARN");
 
                 // errMessage 是门户自己写的失败原因, 优先用它
                 string emsg = ParseErrMessage(r.Body);
@@ -1372,7 +1467,7 @@ namespace Sicau
                     return o;
                 }
                 Log("首次提交后仍未联网, 可能是有其他设备在线, 自动重试一次");
-                System.Threading.Thread.Sleep(2000);
+                System.Threading.Thread.Sleep(800);   // 原来固定 2 秒, 缩短到 800ms: 重试间隔不必那么长
             }
         }
 
@@ -1443,6 +1538,45 @@ namespace Sicau
                     && outp.IndexOf("失败", StringComparison.Ordinal) < 0;
             }
             catch (Exception ex) { message = ex.Message; return false; }
+        }
+
+        /// <summary>
+        /// 热点共享前置自检: 跑 hotspot check, 解析 ICS(Internet 连接共享)服务状态。
+        /// 返回 (是否管理员, ICS 服务摘要, 是否需要提权), 开热点前显示出来,
+        /// 这样"连得上但没网"能在开之前就预警, 而不是事后让用户猜。
+        /// </summary>
+        public static bool CheckHotspotIcs(out bool isAdmin, out string services, out bool needAdmin)
+        {
+            isAdmin = false; needAdmin = false; services = "";
+            try
+            {
+                string o = RunHotspot("check");
+                foreach (var raw in o.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string line = raw.Trim();
+                    int i = line.IndexOf('=');
+                    if (i < 1) continue;
+                    string k = line.Substring(0, i).Trim();
+                    string v = line.Substring(i + 1).Trim();
+                    if (k == "ics.admin") isAdmin = v == "1";
+                    else if (k == "ics.services") services = v;
+                    else if (k == "ics.needadmin") needAdmin = v == "1";
+                }
+                return services.Length > 0;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>本机当前进程是否具备管理员权限(热点自检与提示共用)。</summary>
+        public static bool IsAdministrator()
+        {
+            try
+            {
+                var wi = System.Security.Principal.WindowsIdentity.GetCurrent();
+                return new System.Security.Principal.WindowsPrincipal(wi).IsInRole(
+                    System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
         }
 
         public static string RunHotspot(string action)
