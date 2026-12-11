@@ -1659,6 +1659,8 @@ namespace Sicau
                     AppendLog(force ? ("按周期(" + mins + " 分钟)强制复检一次(兜底)")
                                     : ("按周期(" + mins + " 分钟)检查网络"));
                     DoAuthAsync(force);
+                    // 周期复检顺带看热点: 任何原因被关掉都自动恢复(见 EnsureHotspotOn)
+                    EnsureHotspotOn("周期");
                 };
                 trayTimer.Start();
                 AppendLog("已开启周期复检: 每 " + mins + " 分钟一次(有网就跳过, 每 6 轮强制一次)");
@@ -1726,6 +1728,55 @@ namespace Sicau
             catch { }
         }
 
+        // ------------------------------------------------ 热点守护
+        // 开机开一次热点 + 开机后 8 分钟补试, 覆盖不了「合盖睡眠」这种场景:
+        // 睡眠会把热点关掉, 醒来时补试窗口早过了, 热点就再也不会开。
+        // 所以在周期复检和睡眠唤醒复检时顺带看一眼: 被关了就自动重开。
+        DateTime lastHotspotGuard = DateTime.MinValue;
+        const int hotspotGuardCooldownSec = 60;   // 唤醒瞬间网络/电源/周期事件连着来, 节流别每次都起 powershell
+
+        void EnsureHotspotOn(string why)
+        {
+            // 没勾「自动开热点」就别擅自开 —— 尊重用户设置
+            try { if (!Core.LoadCfg().AutoHotspot) return; } catch { return; }
+            // 开机补试还在跑时交给补试逻辑, 别两边一起开
+            if (hotspotRetryLeft > 0 && hotspotRetryTimer != null && hotspotRetryTimer.Enabled) return;
+            var now = DateTime.Now;
+            if ((now - lastHotspotGuard).TotalSeconds < hotspotGuardCooldownSec) return;
+            lastHotspotGuard = now;
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    string ssid, pass, band, state, failure;
+                    int clients;
+                    if (!Core.GetHotspotInfo(out ssid, out pass, out band, out state, out clients, out failure))
+                    {
+                        Core.Log(why + "热点守护: 读不到热点状态(" + failure + "), 跳过", "WARN");
+                        return;
+                    }
+                    if (string.Equals(state, "On", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Core.Log(why + "热点守护: 热点已开, 无需操作");
+                        return;
+                    }
+                    // 热点被关了 → 自动重开
+                    string r;
+                    try { r = Core.RunHotspot("on"); }
+                    catch (Exception ex) { r = "开热点异常: " + ex.Message; }
+                    bool ok = HotspotLooksOn(r);
+                    string one = r.Replace("\r\n", " | ").Replace("\n", " | ");
+                    Core.Log(why + "热点守护: 热点被关, 自动重开 → " + (ok ? "成功" : "失败") + ": " + one,
+                             ok ? "INFO" : "WARN");
+                }
+                catch (Exception ex)
+                {
+                    try { Core.Log(why + "热点守护异常: " + ex.Message, "WARN"); } catch { }
+                }
+            });
+        }
+
         // ------------------------------------------------ 睡眠/断网恢复后立刻复检
         // 合盖=睡眠。醒来后门户会话已经作废, 但网卡自始至终是 up 的, 所以
         // NetworkChange 不一定会报; 而"开机自动认证"一辈子只在开机那一刻做过一次。
@@ -1749,6 +1800,8 @@ namespace Sicau
                 lastWakeCheck = now;
                 Core.Log(why + " → 立即复检");
                 DoAuthAsync(true);
+                // 睡眠会把热点关掉; 唤醒时顺手把热点也恢复(见 EnsureHotspotOn)
+                EnsureHotspotOn(why);
             }
             catch { }
         }

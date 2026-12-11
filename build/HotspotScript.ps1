@@ -76,7 +76,11 @@ function Get-Mgr {
         try { $lvl = [string]$p.GetNetworkConnectivityLevel() } catch { }
         $wlan = $false
         try { $wlan = [bool]$p.IsWlanConnectionProfile } catch { }
-        $cands += [pscustomobject]@{ Profile = $p; Name = $name; Level = $lvl; Wlan = $wlan }
+        # 虚拟交换机网卡(WSL/Hyper-V/Docker/vSwitch)共享不出去: 开机早期它比有线先就绪,
+        # 若被选中就会"已开启热点但状态=已关闭"。识别出来, 排序时压到最后。
+        $virtual = $false
+        if ($name -match '(vEthernet|vSwitch|WSL|Hyper-V|Docker|VirtualBox|VMware)') { $virtual = $true }
+        $cands += [pscustomobject]@{ Profile = $p; Name = $name; Level = $lvl; Wlan = $wlan; Virtual = $virtual }
     }
     $script:MgrDiag = ('连接配置 {0} 个(热点虚拟网卡 {1} 个), 可用候选 {2} 个' -f $all.Count, $hot, $cands.Count)
     if ($enumErr) { $script:MgrDiag += ('; 枚举连接配置时报错: ' + $enumErr) }
@@ -88,11 +92,12 @@ function Get-Mgr {
     # 再退到任何有线; 最后随便一个。老代码只认"第一个 InternetAccess", 挑不到就抓列表里第一个 ——
     # 那很可能是一条**存着但没连**的 WiFi(level=None), 把它共享出去当然不对。
     $ordered = @()
-    $ordered += @($cands | Where-Object { $_.Level -eq 'InternetAccess' })
-    $ordered += @($cands | Where-Object { ($_.Level -eq 'LocalAccess' -or $_.Level -eq 'ConstrainedInternetAccess') -and (-not $_.Wlan) })
-    $ordered += @($cands | Where-Object { $_.Level -eq 'LocalAccess' -or $_.Level -eq 'ConstrainedInternetAccess' })
-    $ordered += @($cands | Where-Object { -not $_.Wlan })
-    $ordered += @($cands)
+    $ordered += @($cands | Where-Object { $_.Level -eq 'InternetAccess' -and (-not $_.Virtual) })
+    $ordered += @($cands | Where-Object { ($_.Level -eq 'LocalAccess' -or $_.Level -eq 'ConstrainedInternetAccess') -and (-not $_.Wlan) -and (-not $_.Virtual) })
+    $ordered += @($cands | Where-Object { ($_.Level -eq 'LocalAccess' -or $_.Level -eq 'ConstrainedInternetAccess') -and (-not $_.Virtual) })
+    $ordered += @($cands | Where-Object { -not $_.Wlan -and (-not $_.Virtual) })
+    # 虚拟网卡只在没有任何物理网卡可用时才考虑
+    $ordered += @($cands | Where-Object { $_.Virtual })
 
     foreach ($c in $ordered) {
         try {
