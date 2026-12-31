@@ -38,3 +38,7 @@ release/
 # 本地备份
 *.bak-*
 build/.backup-preopt/
+
+# ---- 本次界面验证截图 / 临时源码备份（不进版本库）----
+build/ui-preview-*.png
+build/.backup-*/

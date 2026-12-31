@@ -530,24 +530,35 @@ namespace Sicau
 
     }
 
-    public class MainForm : Form
+    public class MainForm : Form, IMessageFilter
     {
         InputBox txtUser, txtPass;
         InputBox txtHotspotSsid, txtHotspotPass;
         RichTextBox txtLog;                                          // 用 RichTextBox 才能给搜索命中处标色
-        TextBox txtLogSearch;                                        // 日志筛选框
+        InputBox txtLogSearch;                                       // 日志筛选框
+        CustomScrollBar logScroll;                                   // 自绘滚动条
+        Label lblLogCount;                                           // 日志行数/匹配计数
+        DropDown cboLogLevel;                                        // 日志级别过滤
+        Win11Button btnLogReset;                                     // 重置筛选
+        int logLevelIdx = 0;                                         // 0=全部 1=INFO 2=WARN+ 3=ERROR
         Win11Button btnExport;                                       // 导出日志
         readonly List<string> allLogLines = new List<string>();      // 完整日志行(筛选只影响显示, 不动这份)
         string logFilter = "";                                       // 当前筛选词
         string curHotspotSsid = "", curHotspotPass = "";
         CheckBox chkAutostart, chkAutoHotspot, chkQuietPortal, chkShow;
         Stepper numInterval, numLogKeep;
-        Label lblStatus, lblHint, lblLogKeepHint;
+        StatusBadge lblStatus;
+        Label lblHint, lblLogKeepHint;
         /// <summary>日志为空时盖在日志框上的灰提示。是独立 Label、**不写进 txtLog**，
         /// 否则会被「复制」带走、被滚动、还会被当成一条日志。</summary>
         Label lblLogEmpty;
-        Win11Button btnSave, btnAuth, btnHotOn, btnHotOff, btnHotStatus, btnOpen, btnClear, btnProbe;
-        Win11Button btnInstall, btnUninstall, btnAbout, btnRepair, btnCopyLog;
+        Win11Button btnSave, btnAuth, btnHotOn, btnHotOff, btnHotStatus, btnProbe, btnMore;
+        Win11Button btnLogCopy, btnLogClear;
+        ContextMenuStrip moreMenu, trayMenu;
+        StatusBadge lblHotspotState;
+        string lastHotspotState = "";
+        string lastStatusText = "";
+        string lastStatusDetail = "";
         ToolTip tips;      // 按钮名为了挤进一排被缩短了, 全名在这里
         DropDown cboBand, cboTheme, cboBoot;
         // 连接方式: 0=自动, 1=仅有线, 2=仅无线。
@@ -577,6 +588,7 @@ namespace Sicau
 
         public MainForm()
         {
+            Application.AddMessageFilter(this);   // 日志区滚轮: 光标在日志上时即使没有焦点也滚动
             Icon = AppIcon.Get(AppIcon.Green);   // 窗口/任务栏图标, 跟 EXE 图标保持一致
             BuildUi();
             BuildTray();
@@ -592,6 +604,7 @@ namespace Sicau
             // 启动时按主题刷一遍控件色。
             // (不能指望 cboTheme 的 SelectedIndexChanged: 值没变时它不会触发)
             Restyle(this, Theme.Bg);
+            RestyleMoreMenu();
             uiReady = true;
         }
 
@@ -616,8 +629,9 @@ namespace Sicau
         // ================================================================
         TableLayoutPanel root;
         FlowLayoutPanel pnlButtons, pnlBottom;
-        TableLayoutPanel pnlChecks;
-        CardPanel cardSettings, cardChecks, cardLog;
+        FlowLayoutPanel pnlChecks;
+        TableLayoutPanel actionRow;
+        CardPanel cardSettings, cardHotspot, cardLog;
         Panel header;   // 标题栏(左: 名称 / 右: 界面主题 + 认证成功后)
         TableLayoutPanel titleBox;      // 标题栏左边那块(名称 + 副标题)
         FlowLayoutPanel headerSettings; // 标题栏右边那两个下拉框
@@ -634,56 +648,54 @@ namespace Sicau
             MaximizeBox = true;
             MinimizeBox = true;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(Theme.Px(760), Theme.Px(680));
-            MinimumSize = new Size(Theme.Px(620), Theme.Px(500));
+            ClientSize = new Size(Theme.Px(780), Theme.Px(700));
+            MinimumSize = new Size(Theme.Px(700), Theme.Px(560));
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
 
             root = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 8,
-                Padding = Theme.Pad(18, 14, 18, 12),
-                BackColor = Theme.CardSolid
+                RowCount = 7,
+                Padding = Theme.Pad(16, 14, 16, 12),
+                BackColor = Theme.Bg
             };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             for (int i = 0; i < 5; i++) root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));   // 日志卡片吃剩下的高度
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            // 标题栏里要用这两个下拉框, 所以先建好(它们都是 MainForm 的字段, 建在哪不影响别的)
-            cboTheme = new DropDown(112);
-            cboTheme.Height = Theme.Px(32);
+            // ---------------- 顶部两个全局下拉 ----------------
+            cboTheme = new DropDown(128);
+            cboTheme.Height = Theme.Px(30);
             cboTheme.Margin = Padding.Empty;
             cboTheme.Items.AddRange(new object[] { "跟随系统", "浅色", "深色" });
             cboTheme.SelectedIndex = 0;
             cboTheme.SelectedIndexChanged += (s, e) => ApplyTheme(SelectedTheme(), false);
 
-            cboBoot = new DropDown(128);
-            cboBoot.Height = Theme.Px(32);
+            cboBoot = new DropDown(176);
+            cboBoot.Height = Theme.Px(30);
             cboBoot.Margin = Padding.Empty;
             cboBoot.Items.AddRange(new object[] { "自动退出程序", "留在托盘监测" });
             cboBoot.SelectedIndex = 0;
             cboBoot.SelectedIndexChanged += (s, e) => UpdateIntervalEnabled();
 
-            // ---------------- 标题栏: 左名称, 右两个全局设置 ----------------
+            // ---------------- 标题栏 ----------------
             header = new Panel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                BackColor = Theme.CardSolid,
-                Margin = Theme.Pad(2, 2, 0, 16)
+                BackColor = Theme.Bg,
+                Margin = Theme.Pad(2, 0, 2, 12)
             };
-
             titleBox = new TableLayoutPanel
             {
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 1,
                 RowCount = 2,
-                BackColor = Theme.CardSolid,
+                BackColor = Theme.Bg,
                 Margin = new Padding(0)
             };
             titleBox.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -692,33 +704,41 @@ namespace Sicau
             titleBox.Controls.Add(new Label
             {
                 Text = "校园网自动认证",
-                Font = Fonts.Title,
+                Font = Fonts.H1,
                 ForeColor = Theme.Ink,
-                BackColor = Theme.CardSolid,
+                BackColor = Theme.Bg,
                 AutoSize = true,
-                Margin = Theme.Pad(0, 0, 0, 3)
+                Margin = Theme.Pad(0, 0, 0, 4)
             }, 0, 0);
-            titleBox.Controls.Add(new Label
+            var pillRow = Flow(pnl =>
             {
-                Text = Sicau.Site.PortalHost + " · 开机自动登录",
-                ForeColor = Theme.InkDim,
-                BackColor = Theme.CardSolid,
-                AutoSize = true,
-                Tag = "dim",
-                Margin = Theme.Pad(1, 0, 0, 0)
-            }, 0, 1);
+                pnl.BackColor = Theme.Bg;
+                pnl.Margin = new Padding(0);
+                var pill = new StatusBadge { ShowDot = false, BackColor = Theme.Bg, Font = Fonts.Small, Margin = new Padding(0) };
+                pill.SetBadge(Sicau.Site.PortalHost, BadgeKind.Neutral);
+                pnl.Controls.Add(pill);
+                pnl.Controls.Add(new Label
+                {
+                    Text = "开机自动登录",
+                    Font = Fonts.Small,
+                    ForeColor = Theme.InkFaint,
+                    BackColor = Theme.Bg,
+                    AutoSize = true,
+                    Tag = "faint",
+                    Margin = Theme.Pad(8, 3, 0, 0)
+                });
+            });
+            titleBox.Controls.Add(pillRow, 0, 1);
             titleBox.Location = new Point(0, 0);
             header.Controls.Add(titleBox);
 
             headerSettings = Flow(pnl =>
             {
-                pnl.BackColor = Theme.CardSolid;
+                pnl.BackColor = Theme.Bg;
                 pnl.Controls.Add(HeaderField("界面主题", cboTheme));
                 pnl.Controls.Add(HeaderField("认证成功后", cboBoot));
             });
             header.Controls.Add(headerSettings);
-            // 窗口变宽时两个设置贴右边, 纵向跟标题垂直居中
-            //  (挂 SizeChanged 而不是 Layout: 改子控件位置不会再触发 SizeChanged, 挂 Layout 会递归)
             header.SizeChanged += (s, e) =>
             {
                 int x = header.ClientSize.Width - headerSettings.Width;
@@ -727,14 +747,14 @@ namespace Sicau
             };
             root.Controls.Add(header, 0, 0);
 
-            // ---------------- 设置卡片 ----------------
+            // ---------------- Card 1: 账号与网络 ----------------
             cardSettings = new CardPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Padding = Theme.Pad(14, 10, 14, 4),
-                Margin = Theme.Pad(0, 0, 0, 8)
+                Padding = Theme.Pad(16, 12, 16, 6),
+                Margin = Theme.Pad(0, 0, 0, 10)
             };
             gridHost = new TableLayoutPanel
             {
@@ -752,25 +772,10 @@ namespace Sicau
             txtUser = new InputBox(168);
             txtPass = new InputBox(168);
             txtPass.Inner.UseSystemPasswordChar = true;
-
-            // 热点名称/密码: 打开界面时自动读出当前值填上
-            txtHotspotSsid = new InputBox(168);
-            txtHotspotPass = new InputBox(168);
-
-            chkShow = new CheckBox
+            txtPass.Inner.KeyDown += (s, e) =>
             {
-                Text = "显示密码",
-                AutoSize = true,
-                Font = Fonts.UI,
-                ForeColor = Theme.Ink,
-                BackColor = Theme.CardSolid,
-                Anchor = AnchorStyles.Left,
-                Margin = new Padding(0)
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; DoAuthAsync(false); }
             };
-            chkShow.CheckedChanged += (s, e) => txtPass.Inner.UseSystemPasswordChar = !chkShow.Checked;
-
-            // 密码框不再套一层 Flow 壳：壳是 AutoSize 的，宽度永远是输入框自己的 168，
-            // 于是「学号框右沿 → 密码标签」之间留 125px 死区。直接放进网格才能跟着列宽铺满。
             Stretch(txtUser);
             Stretch(txtPass);
 
@@ -780,9 +785,10 @@ namespace Sicau
             numInterval.Value = 5;
             lblHint = new Label
             {
-                Tag = "dim",
-                Text = "分钟（0 = 不复检）",
-                ForeColor = Theme.InkDim,
+                Tag = "faint",
+                Text = "分钟 · 0不复检",
+                Font = Fonts.Small,
+                ForeColor = Theme.InkFaint,
                 BackColor = Theme.CardSolid,
                 AutoSize = true,
                 Anchor = AnchorStyles.Left,
@@ -794,9 +800,10 @@ namespace Sicau
             numLogKeep.Value = 24;
             lblLogKeepHint = new Label
             {
-                Tag = "dim",
-                Text = "小时（0 = 不自动删）",
-                ForeColor = Theme.InkDim,
+                Tag = "faint",
+                Text = "小时 · 0不删",
+                Font = Fonts.Small,
+                ForeColor = Theme.InkFaint,
                 BackColor = Theme.CardSolid,
                 AutoSize = true,
                 Anchor = AnchorStyles.Left,
@@ -815,20 +822,19 @@ namespace Sicau
                 pnl.Controls.Add(lblLogKeepHint);
             });
 
-            // 连接方式: 一个下拉, 三选一(自动 / 仅有线 / 仅无线)。
-            // 「自动」是默认: 谁在线用谁, 具体挑哪个由 Core.ConcreteMode 在认证时决定。
             cboMode = new DropDown(168);
             cboMode.Items.AddRange(new object[] { "自动", "仅有线", "仅无线" });
             cboMode.SelectedIndex = 0;
             cboMode.SelectedIndexChanged += (s, e) => ApplyMode(cboMode.SelectedIndex);
 
             cboSsid = new DropDown(168);
-            cboSsid.Editable = true;      // 扫到的只是候选, 也可以直接手打
+            cboSsid.Editable = true;
             btnScan = new Win11Button
             {
                 Text = "扫描",
-                MinimumSize = new Size(Theme.Px(66), Theme.Px(32)),
-                Padding = Theme.Pad(14, 0, 14, 0),
+                Subtle = true,
+                MinimumSize = new Size(Theme.Px(60), Theme.Px(30)),
+                Padding = Theme.Pad(10, 0, 10, 0),
                 Margin = Theme.Pad(0, 0, 0, 10)
             };
             btnScan.Click += (s, e) => ScanWifiAsync();
@@ -839,38 +845,73 @@ namespace Sicau
                 pnl.Controls.Add(btnScan);
             });
 
-            cboBand = new DropDown(168);
-            cboBand.Items.AddRange(new object[] { "自动", "仅 2.4GHz", "仅 5GHz" });
-            cboBand.SelectedIndex = 0;
-
-            // ---- 设置表 ----
-            //  不再有页签条: 连接方式回到下拉, WiFi 名称跟着「仅无线」自动显隐,
-            //  热点那几行一直摆着(它们本来就是独立功能, 藏在页签里更难找)。
-
-            //  标签列用 AutoSize: 宽度由文字自己量出来, 高了 DPI/换了字体都不会把字切掉。
-            //  (以前写死 72px, 125% 缩放下文字要 80px 才放得下, 于是「WiFi 名称」被挤成两行)
-            grid = MakeGrid(6);
-            //  四列全 AutoSize: 宽度由内容自己量出来。之前第 1/3 列写成 Absolute,
-            //  而「分钟（0 = 只认证一次，不复检）」这段提示是**建完界面之后**才按
-            //  「认证成功后」下拉框的状态换上去的, 列的宽度早定死了, 于是文字被切掉半截。
-            //  交给 AutoSize 让它自己长, 窗口宽度再由 AdaptSize 统一收。
+            grid = MakeGrid(3);
             for (int i = 0; i < 4; i++) grid.ColumnStyles[i] = new ColumnStyle(SizeType.AutoSize);
-
             PutRow(grid, 0, "学号", txtUser, "密码", txtPass);
             PutRow(grid, 1, "检查周期", pnlInterval, "日志保留", pnlLogKeep);
-            // 连接方式 + WiFi 名称 挤在同一行: 只有选了「仅无线」才用得上名称
             grid.Controls.Add(MakeLabel("连接方式"), 0, 2);
-            cboMode.Margin = Theme.Pad(0, 0, 28, 8);
+            cboMode.Margin = Theme.Pad(0, 0, 24, 8);
             Stretch(cboMode);
             grid.Controls.Add(cboMode, 1, 2);
             lblSsid = MakeLabel("WiFi 名称");
             grid.Controls.Add(lblSsid, 2, 2);
             pnlSsid.Margin = Theme.Pad(0, 0, 0, 8);
             grid.Controls.Add(pnlSsid, 3, 2);
+            gridHost.Controls.Add(grid, 0, 0);
+            cardSettings.Controls.Add(gridHost);
+            root.Controls.Add(cardSettings, 0, 1);
 
-            PutRow(grid, 3, "热点名称", txtHotspotSsid, "热点密码", txtHotspotPass);
-            // 频段原本独占一行、右半边整片空白。这里把它和四个热点按钮并进同一行,
-            // 直接省掉一整行(48 逻辑像素)的高度。
+            // ---------------- Card 2: 移动热点 ----------------
+            txtHotspotSsid = new InputBox(168);
+            txtHotspotPass = new InputBox(168);
+            txtHotspotPass.Inner.UseSystemPasswordChar = true;
+            Stretch(txtHotspotSsid);
+            Stretch(txtHotspotPass);
+
+            cboBand = new DropDown(168);
+            cboBand.Items.AddRange(new object[] { "自动", "仅 2.4GHz", "仅 5GHz" });
+            cboBand.SelectedIndex = 0;
+
+            cardHotspot = new CardPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = Theme.Pad(16, 12, 16, 6),
+                Margin = Theme.Pad(0, 0, 0, 10)
+            };
+            var hotWrap = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Theme.CardSolid,
+                Margin = new Padding(0)
+            };
+            hotWrap.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            hotWrap.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            hotWrap.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var hotTitle = Flow(pnl =>
+            {
+                pnl.BackColor = Theme.CardSolid;
+                pnl.Margin = Theme.Pad(0, 0, 0, 8);
+                pnl.Controls.Add(new Label
+                {
+                    Text = "移动热点",
+                    Font = Fonts.UIBold,
+                    ForeColor = Theme.Ink,
+                    BackColor = Theme.CardSolid,
+                    AutoSize = true,
+                    Margin = Theme.Pad(0, 0, 8, 0)
+                });
+                lblHotspotState = new StatusBadge { BackColor = Theme.CardSolid, Font = Fonts.Small, Margin = Theme.Pad(0, 2, 0, 0) };
+                lblHotspotState.SetBadge("状态未知", BadgeKind.Neutral);
+                pnl.Controls.Add(lblHotspotState);
+            });
+            var gridHot = MakeGrid(2);
+            PutRow(gridHot, 0, "热点名称", txtHotspotSsid, "热点密码", txtHotspotPass);
             var pnlHotBtns = Flow(pnl =>
             {
                 pnl.BackColor = Theme.CardSolid;
@@ -878,157 +919,109 @@ namespace Sicau
                 pnl.Controls.Add(Gap());
                 pnl.Controls.Add(btnHotOn = MkB("开热点", false, (s, e) => DoHotspot("on")));
                 pnl.Controls.Add(btnHotOff = MkB("关热点", false, (s, e) => DoHotspot("off")));
-                pnl.Controls.Add(btnHotStatus = MkB("热点状态", false, (s, e) => DoHotspot("status")));
-                pnl.Controls.Add(btnRepair = MkB("修复热点", false, (s, e) => DoRepairHotspot()));
+                pnl.Controls.Add(btnHotStatus = MkB("状态诊断", false, (s, e) => DoHotspot("status")));
             });
-            // 这一行横跨右边三列: 否则那一格被按钮撑宽, 整页(连窗口)会跟着变宽
+            btnHotOn.Secondary = true;
+            btnHotOff.Subtle = true;
+            btnHotStatus.Subtle = true;
             pnlHotBtns.Margin = Theme.Pad(0, 0, 0, 4);
             cboBand.Margin = Theme.Pad(0, 0, 4, 0);
-            grid.Controls.Add(MakeLabel("热点频段"), 0, 4);
-            grid.SetColumnSpan(pnlHotBtns, 3);
-            grid.Controls.Add(pnlHotBtns, 1, 4);
-            gridHost.Controls.Add(grid, 0, 0);
+            gridHot.Controls.Add(MakeLabel("热点频段"), 0, 1);
+            gridHot.SetColumnSpan(pnlHotBtns, 3);
+            gridHot.Controls.Add(pnlHotBtns, 1, 1);
+            hotWrap.Controls.Add(hotTitle, 0, 0);
+            hotWrap.Controls.Add(gridHot, 0, 1);
+            cardHotspot.Controls.Add(hotWrap);
+            root.Controls.Add(cardHotspot, 0, 2);
 
-            cardSettings.Controls.Add(gridHost);
-            root.Controls.Add(cardSettings, 0, 1);
+            // ---------------- 控制选项: 直接放在窗口底上, 不再套一条细胶囊卡片 ----------------
+            pnlChecks = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight,
+                BackColor = Theme.Bg,
+                Margin = Theme.Pad(2, 0, 0, 8),
+                Padding = new Padding(0)
+            };
+            chkAutostart = MakeCheck("开机自动认证");
+            chkAutostart.Checked = true;
+            chkAutostart.Margin = Theme.Pad(0, 0, 18, 0);
+            chkAutoHotspot = MakeCheck("登录后自动开热点");
+            chkAutoHotspot.Margin = Theme.Pad(0, 0, 18, 0);
+            chkQuietPortal = MakeCheck("不自动弹登录页");
+            chkQuietPortal.Margin = Theme.Pad(0, 0, 18, 0);
+            chkShow = MakeCheck("显示密码");
+            chkShow.Margin = new Padding(0);
+            chkShow.CheckedChanged += (s, e) =>
+            {
+                txtPass.Inner.UseSystemPasswordChar = !chkShow.Checked;
+                txtHotspotPass.Inner.UseSystemPasswordChar = !chkShow.Checked;
+            };
+            pnlChecks.Controls.Add(chkAutostart);
+            pnlChecks.Controls.Add(chkAutoHotspot);
+            pnlChecks.Controls.Add(chkQuietPortal);
+            pnlChecks.Controls.Add(chkShow);
+            root.Controls.Add(pnlChecks, 0, 3);
 
-            // ---------------- 复选项卡片 (2x2, 免得挤成一条长龙) ----------------
-            cardChecks = new CardPanel
+            // ---------------- 主操作栏: 左按钮, 右状态胶囊 ----------------
+            actionRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Padding = Theme.Pad(16, 10, 16, 10),
-                Margin = Theme.Pad(0, 0, 0, 8)
-            };
-            pnlChecks = new TableLayoutPanel
-            {
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 4,
+                ColumnCount = 2,
                 RowCount = 1,
-                BackColor = Theme.CardSolid,
-                Margin = new Padding(0)
+                BackColor = Theme.Bg,
+                Margin = Theme.Pad(2, 0, 2, 10)
             };
-            // 四个勾选项原本是 2×2。但其实"排成一排"只是宽度问题，而每项文字都很短，
-            // 挤一排能省下整整一行高度（约 48px），对"更小巧"更划算。
-            // 四列都用 AutoSize: 字数变了不会把后面的字挤掉。
-            for (int i = 0; i < 4; i++)
-                pnlChecks.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            pnlChecks.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
-            chkAutostart = new CheckBox
-            {
-                Text = "开机自动认证",
-                AutoSize = true,
-                Checked = true,
-                Font = Fonts.UI,
-                ForeColor = Theme.Ink,
-                BackColor = Theme.CardSolid,
-                Anchor = AnchorStyles.Left,
-                Margin = Theme.Pad(0, 0, 0, 6)
-            };
-            chkAutoHotspot = new CheckBox
-            {
-                Text = "登录后自动开热点",
-                AutoSize = true,
-                Font = Fonts.UI,
-                ForeColor = Theme.Ink,
-                BackColor = Theme.CardSolid,
-                Anchor = AnchorStyles.Left,
-                Margin = Theme.Pad(0, 0, 0, 6)
-            };
-            chkQuietPortal = new CheckBox
-            {
-                Text = "不自动弹登录页",
-                AutoSize = true,
-                Font = Fonts.UI,
-                ForeColor = Theme.Ink,
-                BackColor = Theme.CardSolid,
-                Anchor = AnchorStyles.Left,
-                Margin = new Padding(0)
-            };
-            chkShow.Anchor = AnchorStyles.Left;
-            // 四个排一排: 前三项右边留 18px 间距, 最后一项不留（否则右侧多出一块空白）
-            chkAutostart.Margin = Theme.Pad(0, 0, 18, 0);
-            chkAutoHotspot.Margin = Theme.Pad(0, 0, 18, 0);
-            chkQuietPortal.Margin = Theme.Pad(0, 0, 18, 0);
-            chkShow.Margin = new Padding(0);
-            pnlChecks.Controls.Add(chkAutostart, 0, 0);
-            pnlChecks.Controls.Add(chkAutoHotspot, 1, 0);
-            pnlChecks.Controls.Add(chkQuietPortal, 2, 0);
-            pnlChecks.Controls.Add(chkShow, 3, 0);
-
-            cardChecks.Controls.Add(pnlChecks);
-            root.Controls.Add(cardChecks, 0, 2);
-
-            // ---------------- 功能按钮 + 工具按钮: 排成一排 ----------------
-            // 原来是上下两排(功能一排、配置目录/卸载/关于再一排), 白白多占一行高度。
-            // 用户要求「一排能放下的就放一排」。8 个按钮在 150% 缩放下总宽约 1.0k 设备像素,
-            // 放得进当前卡片宽度, 于是合成一排, 中间用一个细竖线隔开"主操作/维护"。
+            actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            actionRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             pnlButtons = Flow(pnl =>
             {
-                pnl.BackColor = Theme.CardSolid;
-                pnl.Margin = Theme.Pad(2, 0, 0, 8);
+                pnl.BackColor = Theme.Bg;
+                pnl.Margin = new Padding(0);
                 pnl.Controls.Add(btnSave = MkB("保存", false, (s, e) => DoSave()));
                 pnl.Controls.Add(btnAuth = MkB("认证", true, (s, e) => DoAuthAsync(false)));
                 pnl.Controls.Add(btnProbe = MkB("检测", false, (s, e) => DoProbeAsync()));
                 pnl.Controls.Add(Gap());
-                pnl.Controls.Add(btnOpen = MkB("目录", false, (s, e) => { try { Process.Start("explorer.exe", "\"" + Core.Dir + "\""); } catch { } }));
-                pnl.Controls.Add(btnClear = MkB("清空", false, (s, e) => DoClearLog()));
-                // 「复制」是为了让求助变得便宜: 以前同学出问题只能说"不好使",
-                // 现在点一下就拿到带时间戳的完整日志, 贴过来就能定位。
-                pnl.Controls.Add(btnCopyLog = MkB("复制", false, (s, e) => DoCopyLog()));
-                pnl.Controls.Add(btnInstall = MkB("换目录", false, (s, e) => DoInstallTo()));
-                pnl.Controls.Add(btnUninstall = MkB("卸载", false, (s, e) => DoUninstall()));
-                btnUninstall.DangerOnHover = true;   // 危险动作: 平时与普通按钮一致, 悬停才变红
-                pnl.Controls.Add(btnAbout = MkB("关于", false, (s, e) => ShowAbout()));
+                pnl.Controls.Add(btnMore = MkB("更多 ▾", false, (s, e) => ShowMoreMenu()));
             });
-            root.Controls.Add(pnlButtons, 0, 3);
+            btnSave.Secondary = true;
+            btnProbe.Subtle = true;
+            btnMore.Subtle = true;
+            lblStatus = new StatusBadge { BackColor = Theme.Bg, Font = Fonts.UI, Anchor = AnchorStyles.Right, Margin = new Padding(0) };
+            lblStatus.SetBadge("就绪", BadgeKind.Neutral);
+            actionRow.Controls.Add(pnlButtons, 0, 0);
+            actionRow.Controls.Add(lblStatus, 1, 0);
+            root.Controls.Add(actionRow, 0, 4);
 
-            // 缩成两三个字是为了挤进一排, 全名放 tooltip, 鼠标停一下就看得见。
+            moreMenu = BuildMoreMenu();
+
             tips = new ToolTip { InitialDelay = 350, ReshowDelay = 100, AutoPopDelay = 8000 };
             tips.SetToolTip(btnSave, "保存设置并立即应用");
             tips.SetToolTip(btnAuth, "立即认证一次");
             tips.SetToolTip(btnProbe, "检测当前连接状态");
-            tips.SetToolTip(btnOpen, "打开配置和日志所在目录");
-            tips.SetToolTip(btnClear, "清空日志（界面和日志文件一起清）");
-            tips.SetToolTip(btnCopyLog, "复制日志全文到剪贴板（反馈问题时贴给别人）");
-            tips.SetToolTip(btnInstall, "安装到其他目录");
-            tips.SetToolTip(btnUninstall, "卸载开机自启与安装");
-            tips.SetToolTip(btnAbout, "关于 SICAU-AutoLogin");
-            // 为了四个勾选项挤进一排，这项文字缩短了，全名放这里
+            tips.SetToolTip(btnMore, "更多：配置目录、修复热点、安装/卸载、检查更新、关于");
             tips.SetToolTip(chkQuietPortal, "不自动弹出校园网登录页（改的是 Windows 的联网探测，需要管理员权限）");
-            // 输入框里的字放不下时会被截掉（学号 13 位、热点名 8 个字就顶到边），
-            // 光靠肉眼没法确认到底存了什么 → 悬停给全文。
-            // 注意要挂在 Inner（真正的 TextBox）上：挂在 InputBox 这层容器上，
-            // 鼠标停在框里时命中的是子控件，提示根本不弹。
+            tips.SetToolTip(chkAutostart, "开机时自动执行认证");
+            tips.SetToolTip(chkAutoHotspot, "认证成功后自动开启移动热点");
+            tips.SetToolTip(chkShow, "同时显示/隐藏校园网密码与热点密码");
             tips.SetToolTip(txtUser.Inner, "学号（13 位）");
             tips.SetToolTip(txtPass.Inner, "校园网密码（用 DPAPI 加密保存在本机，日志里不会出现明文）");
             tips.SetToolTip(txtHotspotSsid.Inner, "热点名称。只连有线时要填，名字要和手机开的热点完全一致");
             tips.SetToolTip(txtHotspotPass.Inner, "热点密码（至少 8 位）");
 
-            // ---------------- 状态 ----------------
-            lblStatus = new Label
-            {
-                Text = "●  就绪",
-                Font = Fonts.Status,
-                ForeColor = Theme.InkDim,
-                BackColor = Theme.CardSolid,
-                AutoSize = true,
-                Margin = Theme.Pad(2, 0, 0, 8)
-            };
-            root.Controls.Add(lblStatus, 0, 4);
-
-            // ---------------- 日志卡片 ----------------
+            // ---------------- 日志与诊断卡片 ----------------
             cardLog = new CardPanel
             {
                 Dock = DockStyle.Fill,
-                Padding = Theme.Pad(14, 10, 14, 10),
+                Padding = Theme.Pad(16, 12, 16, 12),
                 Margin = Theme.Pad(0, 0, 0, 8),
-                MinimumSize = new Size(0, Theme.Px(132))
+                MinimumSize = new Size(0, Theme.Px(150))
             };
-            // 日志区: 上面一条「筛选 + 导出」工具行, 下面是可给命中词标色的 RichTextBox
             var logWrap = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -1041,10 +1034,79 @@ namespace Sicau
             logWrap.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             logWrap.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
-            var searchRow = Flow(pnl =>
+            var logToolbar = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 2,
+                RowCount = 2,
+                BackColor = Theme.CardSolid,
+                Margin = Theme.Pad(0, 0, 0, 8)
+            };
+            logToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            logToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            logToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            logToolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            // 第一行: 标题 + 行数/匹配计数 ... 右侧: 导出/复制/清空(明确的次级按钮)
+            var logTitleRow = Flow(pnl =>
             {
                 pnl.BackColor = Theme.CardSolid;
-                pnl.Margin = new Padding(0, 0, 0, 6);
+                pnl.Margin = new Padding(0);
+                pnl.Controls.Add(new Label
+                {
+                    Text = "运行日志",
+                    Font = Fonts.UIBold,
+                    ForeColor = Theme.Ink,
+                    BackColor = Theme.CardSolid,
+                    AutoSize = true,
+                    Margin = Theme.Pad(0, 0, 10, 0)
+                });
+                lblLogCount = new Label
+                {
+                    Text = "0 行",
+                    Font = Fonts.Small,
+                    ForeColor = Theme.InkFaint,
+                    BackColor = Theme.CardSolid,
+                    AutoSize = true,
+                    Tag = "faint",
+                    Margin = new Padding(0)
+                };
+                pnl.Controls.Add(lblLogCount);
+            });
+            var logRight = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = false,
+                FlowDirection = FlowDirection.RightToLeft,
+                BackColor = Theme.CardSolid,
+                Margin = new Padding(0),
+                Padding = new Padding(0),
+                Anchor = AnchorStyles.Right
+            };
+            btnLogClear = MkB("清空", false, (s, e) => DoClearLog());
+            btnLogCopy = MkB("复制", false, (s, e) => DoCopyLog());
+            btnExport = MkB("导出", false, (s, e) => DoExportLog());
+            btnLogClear.Secondary = true;
+            btnLogCopy.Secondary = true;
+            btnExport.Secondary = true;
+            btnLogClear.MinimumSize = new Size(Theme.Px(60), Theme.Px(28));
+            btnLogCopy.MinimumSize = new Size(Theme.Px(60), Theme.Px(28));
+            btnExport.MinimumSize = new Size(Theme.Px(60), Theme.Px(28));
+            btnLogClear.Padding = Theme.Pad(10, 0, 10, 0);
+            btnLogCopy.Padding = Theme.Pad(10, 0, 10, 0);
+            btnExport.Padding = Theme.Pad(10, 0, 10, 0);
+            logRight.Controls.Add(btnLogClear);
+            logRight.Controls.Add(btnLogCopy);
+            logRight.Controls.Add(btnExport);
+
+            // 第二行: 筛选输入框 + 级别下拉 + 重置筛选
+            var logLeft = Flow(pnl =>
+            {
+                pnl.BackColor = Theme.CardSolid;
+                pnl.Margin = Theme.Pad(0, 6, 0, 0);
                 pnl.Controls.Add(new Label
                 {
                     Text = "筛选",
@@ -1054,40 +1116,57 @@ namespace Sicau
                     AutoSize = true,
                     Margin = Theme.Pad(0, 0, 6, 0)
                 });
-                txtLogSearch = new TextBox
-                {
-                    Width = Theme.Px(180),
-                    Font = Fonts.UI,
-                    BackColor = Theme.FieldBg,
-                    ForeColor = Theme.Ink,
-                    BorderStyle = BorderStyle.FixedSingle,
-                    Margin = Theme.Pad(0, 0, 8, 0)
-                };
-                txtLogSearch.TextChanged += (s, e) => { logFilter = txtLogSearch.Text.Trim(); RenderLog(); };
+                txtLogSearch = new InputBox(190);
+                txtLogSearch.Height = Theme.Px(28);
+                txtLogSearch.Margin = Theme.Pad(0, 0, 8, 0);
+                txtLogSearch.SetPlaceholder("搜索日志关键字…");
+                txtLogSearch.TextChangedInner += (s, e) => { logFilter = txtLogSearch.Text.Trim(); RenderLog(true); };
                 pnl.Controls.Add(txtLogSearch);
-                btnExport = MkB("导出", false, (s, e) => DoExportLog());
-                pnl.Controls.Add(btnExport);
+                cboLogLevel = new DropDown(112);
+                cboLogLevel.Height = Theme.Px(28);
+                cboLogLevel.Margin = Theme.Pad(0, 0, 8, 0);
+                cboLogLevel.Items.AddRange(new object[] { "全部级别", "仅 INFO", "仅 WARN+", "仅 ERROR" });
+                cboLogLevel.SelectedIndex = 0;
+                cboLogLevel.SelectedIndexChanged += (s, e) => { logLevelIdx = Math.Max(0, cboLogLevel.SelectedIndex); RenderLog(true); };
+                pnl.Controls.Add(cboLogLevel);
+                btnLogReset = MkB("重置筛选", false, (s, e) => ResetLogFilter());
+                btnLogReset.Secondary = true;
+                btnLogReset.Font = Fonts.Small;
+                btnLogReset.MinimumSize = new Size(Theme.Px(70), Theme.Px(28));
+                btnLogReset.Padding = Theme.Pad(8, 0, 8, 0);
+                btnLogReset.Margin = new Padding(0);
+                pnl.Controls.Add(btnLogReset);
             });
+            logToolbar.Controls.Add(logTitleRow, 0, 0);
+            logToolbar.Controls.Add(logRight, 1, 0);
+            logToolbar.Controls.Add(logLeft, 0, 1);
+            logToolbar.SetColumnSpan(logLeft, 2);
+            tips.SetToolTip(btnExport, "把全部日志导出为 txt 文件（不受筛选影响）");
+            tips.SetToolTip(btnLogCopy, "复制当前筛选结果到剪贴板");
+            tips.SetToolTip(btnLogClear, "清空界面和磁盘上的日志文件");
+            tips.SetToolTip(btnLogReset, "清除关键字与级别筛选，显示全部日志");
+            tips.SetToolTip(txtLogSearch.Inner, "按关键字实时筛选日志（不区分大小写）");
+            tips.SetToolTip(cboLogLevel, "按日志级别筛选：全部 / INFO / WARN+ / ERROR");
 
+            var logBody = new Panel { Dock = DockStyle.Fill, BackColor = Theme.CardSolid, Margin = new Padding(0) };
             txtLog = new RichTextBox
             {
                 Dock = DockStyle.Fill,
                 Multiline = true,
                 ReadOnly = true,
-                ScrollBars = RichTextBoxScrollBars.Vertical,
-                WordWrap = true,   // 关掉换行的话长行会被右边裁掉, 又没有横向滚动条 → 那半句永远看不到
+                ScrollBars = RichTextBoxScrollBars.None,
+                WordWrap = true,
                 Font = Fonts.Mono,
                 BackColor = Theme.CardSolid,
                 ForeColor = Theme.Ink,
                 BorderStyle = BorderStyle.None,
                 DetectUrls = false
             };
-            logWrap.Controls.Add(searchRow, 0, 0);
-            logWrap.Controls.Add(txtLog, 0, 1);
-            cardLog.Controls.Add(logWrap);
-
-            // 空态: 日志框是空的（第一次装、或点了「清空」）时，直接一片空白会让人以为程序没动。
-            // 用独立 Label 叠在上面，有内容就隐藏 —— 见 lblLogEmpty 字段注释。
+            logScroll = new CustomScrollBar { Dock = DockStyle.Right, Width = Theme.Px(8), BackColor = Theme.CardSolid };
+            txtLog.VScroll += (s, e) => SyncLogScroll();
+            txtLog.Resize += (s, e) => SyncLogScroll();
+            txtLog.HandleCreated += (s, e) => SyncLogScroll();
+            logScroll.ValueChanged += (s, e) => ScrollLogTo(logScroll.Value);
             lblLogEmpty = new Label
             {
                 Text = "暂无记录，点「认证」开始",
@@ -1099,25 +1178,30 @@ namespace Sicau
                 TextAlign = ContentAlignment.MiddleCenter,
                 Visible = false
             };
-            cardLog.Controls.Add(lblLogEmpty);
+            logBody.Controls.Add(txtLog);
+            logBody.Controls.Add(logScroll);
+            logBody.Controls.Add(lblLogEmpty);
             lblLogEmpty.BringToFront();
+            logWrap.Controls.Add(logToolbar, 0, 0);
+            logWrap.Controls.Add(logBody, 0, 1);
+            cardLog.Controls.Add(logWrap);
             root.Controls.Add(cardLog, 0, 5);
 
-            // ---------------- 底部 ----------------
-            // 这五个按钮已经并到上面那一排了(见 pnlButtons), 这里只留一个空壳占住字段,
-            // 免得 AdaptSize 里引用 pnlBottom 的地方要改; 它不进 root, 不占高度。
+            // ---------------- 底部弱脚注: 可点击打开配置目录 ----------------
             pnlBottom = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0), Padding = new Padding(0) };
-
             tipLabel = new Label
             {
-                Tag = "dim",
-                Text = "配置和日志保存在 " + Core.Dir,
-                ForeColor = Theme.InkDim,
-                BackColor = Theme.CardSolid,
+                Tag = "faint",
+                Text = "配置和日志保存在 " + Core.Dir + "  ·  点击打开",
+                Font = Fonts.Link,
+                ForeColor = Theme.InkFaint,
+                BackColor = Theme.Bg,
                 AutoSize = true,
-                Margin = Theme.Pad(2, 4, 0, 0)
+                Cursor = Cursors.Hand,
+                Margin = Theme.Pad(2, 2, 0, 0)
             };
-            root.Controls.Add(tipLabel, 0, 7);
+            tipLabel.Click += (s, e) => { try { Process.Start("explorer.exe", "\"" + Core.Dir + "\""); } catch { } };
+            root.Controls.Add(tipLabel, 0, 6);
 
             Controls.Add(root);
         }
@@ -1126,32 +1210,108 @@ namespace Sicau
         /// 窗口底色: 竖向淡渐变 + 左上角一团强调色柔光。
         /// 呼应 DSH 的玻璃质感 —— 卡片是半透明的, 底下得有点颜色变化才显得出层次。
         /// </summary>
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int GetDpiForWindow(IntPtr hwnd);
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x02E0)   // WM_DPICHANGED
+            {
+                int newDpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+                if (newDpi >= 72 && newDpi <= 480)
+                {
+                    try
+                    {
+                        Core.Log("WM_DPICHANGED: " + newDpi);
+                        BeginInvoke(new Action(() => RebuildForDpi(newDpi)));
+                    }
+                    catch (Exception ex) { try { Core.Log("DPI 消息处理失败: " + ex.Message, "WARN"); } catch { } }
+                }
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        /// <summary>跨屏 DPI 变化时按新 DPI 重建整棵界面, 并保留当前未保存的输入。</summary>
+        void RebuildForDpi(int dpi)
+        {
+            try
+            {
+                float newScale = dpi / 96f;
+                if (newScale < 0.75f) newScale = 0.75f;
+                if (newScale > 3f) newScale = 3f;
+                if (Math.Abs(newScale - Theme.Scale) < 0.01f) return;
+                try { Core.Log("DPI 重建: " + Theme.Scale + " -> " + newScale); } catch { }
+
+                // 1) 抓取当前界面值(未保存的编辑也不能丢)
+                string dUser = txtUser == null ? "" : txtUser.Text;
+                string dPass = txtPass == null ? "" : txtPass.Text;
+                string dHotSsid = txtHotspotSsid == null ? "" : txtHotspotSsid.Text;
+                string dHotPass = txtHotspotPass == null ? "" : txtHotspotPass.Text;
+                string dSsid = cboSsid == null ? "" : cboSsid.Text;
+                int dInterval = numInterval == null ? 0 : numInterval.Value;
+                int dLogKeep = numLogKeep == null ? 0 : numLogKeep.Value;
+                int dMode = cboMode == null ? 0 : cboMode.SelectedIndex;
+                int dBand = cboBand == null ? 0 : cboBand.SelectedIndex;
+                int dTheme = cboTheme == null ? 0 : cboTheme.SelectedIndex;
+                int dBoot = cboBoot == null ? 0 : cboBoot.SelectedIndex;
+                bool dAuto = chkAutostart == null || chkAutostart.Checked;
+                bool dAutoHot = chkAutoHotspot != null && chkAutoHotspot.Checked;
+                bool dQuiet = chkQuietPortal != null && chkQuietPortal.Checked;
+                bool dShow = chkShow != null && chkShow.Checked;
+
+                // 2) 换缩放并释放旧控件
+                Theme.Scale = newScale;
+                if (tips != null) { tips.Dispose(); tips = null; }
+                if (moreMenu != null) { moreMenu.Dispose(); moreMenu = null; }
+                SuspendLayout();
+                var old = new List<Control>();
+                foreach (Control c in Controls) old.Add(c);
+                Controls.Clear();
+                foreach (Control c in old) { try { c.Dispose(); } catch { } }
+
+                // 3) 重建并恢复
+                BuildUi();
+                txtUser.Text = dUser;
+                txtPass.Text = dPass;
+                txtHotspotSsid.Text = dHotSsid;
+                txtHotspotPass.Text = dHotPass;
+                cboSsid.Text = dSsid;
+                numInterval.Value = dInterval;
+                numLogKeep.Value = dLogKeep;
+                chkAutostart.Checked = dAuto;
+                chkAutoHotspot.Checked = dAutoHot;
+                chkQuietPortal.Checked = dQuiet;
+                chkShow.Checked = dShow;
+                txtPass.Inner.UseSystemPasswordChar = !dShow;
+                txtHotspotPass.Inner.UseSystemPasswordChar = !dShow;
+                cboMode.SelectedIndex = dMode;
+                cboBand.SelectedIndex = dBand;
+                cboTheme.SelectedIndex = dTheme;
+                cboBoot.SelectedIndex = dBoot;
+                UpdateIntervalEnabled();
+                txtLogSearch.Text = logFilter;
+                cboLogLevel.SelectedIndex = logLevelIdx;
+
+                Restyle(this, Theme.Bg);
+                RestyleMoreMenu();
+                RenderLog();
+                SetStatus(lastStatusText.Length > 0 ? lastStatusText : "就绪", lastStatusColor);
+                SetHotspotState(lastHotspotState);
+                ResumeLayout(true);
+                AdaptSize();
+                PerformLayout();
+                Invalidate(true);
+                try { Dwm.SetTitleBarDark(Handle, Theme.Dark); } catch { }
+            }
+            catch (Exception ex) { try { Core.Log("DPI 重建失败: " + ex, "ERROR"); } catch { } }
+        }
+
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
-            Rectangle r = ClientRectangle;
-            if (r.Width <= 0 || r.Height <= 0) return;
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-
-            using (var lg = new System.Drawing.Drawing2D.LinearGradientBrush(
-                new Rectangle(0, 0, Math.Max(1, r.Width), Math.Max(1, r.Height)),
-                Theme.BgTop, Theme.Bg, 90f))
-                g.FillRectangle(lg, r);
-
-            int glow = Theme.Px(420);
-            if (glow > 0)
-            {
-                using (var path = new System.Drawing.Drawing2D.GraphicsPath())
-                {
-                    path.AddEllipse(-glow / 3, -glow / 2, glow, glow);
-                    using (var pg = new System.Drawing.Drawing2D.PathGradientBrush(path))
-                    {
-                        pg.CenterColor = Theme.Glow;
-                        pg.SurroundColors = new Color[] { Color.FromArgb(0, Theme.Glow) };
-                        g.FillPath(pg, path);
-                    }
-                }
-            }
+            // 干净的窗口底色, 不再叠大面积渐变和柔光
+            e.Graphics.Clear(Theme.Bg);
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -1163,6 +1323,13 @@ namespace Sicau
             StartTrayTimer();              // 留在托盘时按周期自动复检
             HookPowerEvents();             // 睡眠/断网恢复后立刻复检(见 WakeCheck)
             if (RetryHotspotOnBoot) { RetryHotspotOnBoot = false; StartHotspotRetry(); }   // 只有开机那次开热点失败才用
+            try
+            {
+                int wd = GetDpiForWindow(Handle);
+                if (wd > 0 && Math.Abs(wd / 96f - Theme.Scale) > 0.01f)
+                    BeginInvoke(new Action(() => RebuildForDpi(wd)));
+            }
+            catch { }
         }
 
         /// <summary>标题栏右边用的「小标签 + 下拉框」, 标签跟下拉框垂直居中。</summary>
@@ -1171,21 +1338,20 @@ namespace Sicau
             box.Margin = new Padding(0);
             return Flow(pnl =>
             {
-                pnl.BackColor = Theme.CardSolid;
+                pnl.BackColor = Theme.Bg;
                 pnl.Margin = Theme.Pad(14, 0, 0, 0);
-                // 标签用固定高度 + 垂直居中: 居中要跟下拉框真正对齐,
-                // 靠 Margin 凑(top=7) 在不同字体大小下会歪
                 var lb = new Label
                 {
                     Text = label,
+                    Font = Fonts.Small,
                     ForeColor = Theme.InkDim,
-                    BackColor = Theme.CardSolid,
+                    BackColor = Theme.Bg,
                     AutoSize = false,
                     Height = box.Height,
-                    Width = TextRenderer.MeasureText(label, Fonts.UI).Width + Theme.Px(2),
+                    Width = TextRenderer.MeasureText(label, Fonts.Small).Width + Theme.Px(2),
                     TextAlign = ContentAlignment.MiddleLeft,
                     Tag = "dim",
-                    Margin = Theme.Pad(0, 0, 7, 0)
+                    Margin = Theme.Pad(0, 0, 6, 0)
                 };
                 pnl.Controls.Add(lb);
                 pnl.Controls.Add(box);
@@ -1276,7 +1442,9 @@ namespace Sicau
             BackColor = Theme.Bg;
             ForeColor = Theme.Ink;
             Restyle(this, Theme.Bg);
-            if (lblStatus != null) lblStatus.ForeColor = lastStatusColor;
+            if (lblStatus != null && lastStatusText.Length > 0) SetStatus(lastStatusText, lastStatusColor);
+            RestyleMoreMenu();
+            SetHotspotState(lastHotspotState);
 
             try { if (IsHandleCreated) Dwm.SetTitleBarDark(Handle, Theme.Dark); } catch { }
             Invalidate(true);
@@ -1303,9 +1471,9 @@ namespace Sicau
                 if (ib != null)
                 {
                     ib.BackColor = surface;
-                    ib.Fill = Theme.FieldBg;
-                    ib.Line = Theme.InputBorder;
-                    if (ib.Inner != null) { ib.Inner.BackColor = Theme.FieldBg; ib.Inner.ForeColor = Theme.Ink; }
+                    ib.Fill = Theme.FieldSolid;
+                    ib.Line = Theme.FieldBorder;
+                    if (ib.Inner != null) { ib.Inner.BackColor = Theme.FieldSolid; ib.Inner.ForeColor = Theme.Ink; }
                 }
                 else if (cp != null)
                 {
@@ -1342,7 +1510,10 @@ namespace Sicau
                     // 在真实消息循环里会错位 —— 页签/按钮上叠出别的控件的文字(2026-10-28 实测)。
                     c.BackColor = surface;
                     if (c is Label || c is CheckBox)
-                        c.ForeColor = ("dim".Equals(c.Tag)) ? Theme.InkDim : Theme.Ink;
+                    {
+                        if (c is Label && ("faint".Equals(c.Tag) || c == tipLabel)) c.ForeColor = Theme.InkFaint;
+                        else c.ForeColor = ("dim".Equals(c.Tag)) ? Theme.InkDim : Theme.Ink;
+                    }
                 }
 
                 if (c.HasChildren) Restyle(c, childSurface);
@@ -1386,12 +1557,12 @@ namespace Sicau
             if (labelL != null)
             {
                 g.Controls.Add(MakeLabel(labelL), 0, row);
-                if (cL != null) { cL.Margin = Theme.Pad(0, 0, 28, 6); Stretch(cL); g.Controls.Add(cL, 1, row); }
+                if (cL != null) { cL.Margin = Theme.Pad(0, 0, 24, 8); Stretch(cL); g.Controls.Add(cL, 1, row); }
             }
             if (labelR != null)
             {
                 g.Controls.Add(MakeLabel(labelR), 2, row);
-                if (cR != null) { cR.Margin = Theme.Pad(0, 0, 0, 6); Stretch(cR); g.Controls.Add(cR, 3, row); }
+                if (cR != null) { cR.Margin = Theme.Pad(0, 0, 0, 8); Stretch(cR); g.Controls.Add(cR, 3, row); }
             }
         }
 
@@ -1437,10 +1608,24 @@ namespace Sicau
                 AutoSize = true,
                 Anchor = AnchorStyles.Left,
                 Font = Fonts.UI,
-                ForeColor = Theme.Ink,
+                ForeColor = Theme.InkDim,
                 BackColor = Theme.CardSolid,
+                Tag = "dim",
                 Margin = Theme.Pad(0, 0, 12, 8)
             };
+        }
+
+        CheckBox MakeCheck(string text)
+        {
+            var c = new Win11CheckBox();
+            c.Text = text;
+            c.Font = Fonts.UI;
+            c.AutoSize = false;
+            c.Size = new Size(Theme.Px(26) + TextRenderer.MeasureText(text, Fonts.UI).Width + Theme.Px(4), Theme.Px(24));
+            c.BackColor = Theme.Bg;
+            c.ForeColor = Theme.Ink;
+            c.Anchor = AnchorStyles.Left;
+            return c;
         }
 
         FlowLayoutPanel Flow(Action<FlowLayoutPanel> fill)
@@ -1496,46 +1681,29 @@ namespace Sicau
         {
             try
             {
-                // 标题栏不能用 header.PreferredSize —— 那两个下拉框是贴右边的, 标题栏有多宽它就报多宽,
-                // 于是「需要多宽」永远等于「现在多宽」, 窗口再也瘦不回去。按内容算才对。
                 int headerNeed = titleBox == null ? 0
                     : titleBox.PreferredSize.Width + headerSettings.Margin.Horizontal + headerSettings.PreferredSize.Width;
-
-                int needW = Math.Max(pnlButtons.PreferredSize.Width,
-                            Math.Max(pnlBottom.PreferredSize.Width,
+                int needW = Math.Max(actionRow.PreferredSize.Width,
                             Math.Max(headerNeed,
-                            Math.Max(cardSettings.PreferredSize.Width, cardChecks.PreferredSize.Width)))) + Theme.Px(40);
+                            Math.Max(cardSettings.PreferredSize.Width,
+                            Math.Max(cardHotspot.PreferredSize.Width, pnlChecks.PreferredSize.Width)))) + Theme.Px(40);
 
-                // 高度 = 每一行「自己要的高度 + 自己的下外边距」逐行加起来。
-                //
-                // 以前是手工把几个块的 PreferredSize.Height 相加, 漏了每块的 Margin.Vertical
-                // （PutRow 给每个控件 8 的下边距, 8 行就是 96px 的逻辑高度）。少算这 96px 的后果
-                // 不是「窗口小一点」, 而是 TableLayoutPanel 先按剩余空间给日志那行（Percent 100）
-                // 分了 63px, 而 cardLog 有 MinimumSize 144px, 控件被撑到 144 就直接压到下一行上
-                // —— 底部那排按钮（配置目录/清空日志/…）整个盖在日志文字上。
-                // 所以这里必须按行算, 不能漏 Margin。
+                // 高度 = 每一行「自己要的高度 + 自己的下外边距」逐行累加, 不漏 Margin。
                 int fixedH = root.Padding.Vertical + cardLog.MinimumSize.Height + cardLog.Margin.Vertical;
                 foreach (Control c in root.Controls)
                 {
-                    if (c == cardLog) continue;          // 它已经按下限算过了
+                    if (c == cardLog) continue;
                     fixedH += c.PreferredSize.Height + c.Margin.Vertical;
                 }
 
-                // 宽高直接以内容为准。
-                // 以前写的是 Math.Max(现值, 需要值) —— 只会变胖不会变瘦, 于是删掉页签条之后
-                // 窗口还停在原来那个尺寸, 白留一大片空白。
-                int bw = Width - ClientSize.Width, bh = Height - ClientSize.Height;   // 边框/标题栏厚度
-
-                // 最小宽度按「按钮排自然需求 + 余量」定：9 颗按钮一排实测 739 逻辑，
-                // 加左右 padding 36 与余量 20 ≈ 796。定死这个下限，窗口就**不能被拖到
-                // 按钮会溢出的宽度**（按钮排 WrapContents=false，溢出是静默裁掉，用户看不出丢了按钮）。
+                int bw = Width - ClientSize.Width, bh = Height - ClientSize.Height;
                 MinimumSize = new Size(
-                    Math.Max(Theme.Px(796), needW + bw),
+                    Math.Max(Theme.Px(700), needW + bw),
                     Math.Min(fixedH + bh, Theme.Px(560)));
 
                 ClientSize = new Size(
-                    Math.Max(needW, Math.Max(Theme.Px(520), MinimumSize.Width - bw)),
-                    Math.Max(fixedH, Theme.Px(360)));
+                    Math.Max(needW, Math.Max(Theme.Px(560), MinimumSize.Width - bw)),
+                    Math.Max(fixedH, Theme.Px(380)));
 
                 Rectangle wa = Screen.FromControl(this).WorkingArea;
                 int w = Math.Min(ClientSize.Width, wa.Width - Theme.Px(24));
@@ -1553,6 +1721,13 @@ namespace Sicau
             ScanWifiAsync();
             LoadHotspotInfoAsync();
             StartAutoUpdateCheck();
+            // 测试钩子: SICAU_TEST_DPI=96/144/192 可在启动后走一遍动态 DPI 重建
+            string td = Environment.GetEnvironmentVariable("SICAU_TEST_DPI");
+            if (!string.IsNullOrEmpty(td))
+            {
+                int v;
+                if (int.TryParse(td, out v)) BeginInvoke(new Action(() => RebuildForDpi(v)));
+            }
         }
 
         /// <summary>
@@ -1609,14 +1784,22 @@ namespace Sicau
             catch { }
         }
 
-        /// <summary>后台探一次网络, 回主线程更新托盘图标。</summary>
+        /// <summary>后台探一次网络, 回主线程更新托盘图标与状态胶囊。</summary>
         void RefreshTrayStateAsync()
         {
             Task.Run(() =>
             {
                 bool on = false;
-                try { on = Core.TestOnline(4); } catch { }
+                string detail = "";
+                try { on = Core.TestOnlineDetailed(4, out detail); } catch { }
+                string ip = "";
+                try { ip = Core.OutboundIP("223.5.5.5"); } catch { }
+                string mode = "";
+                try { mode = Core.ModeCn(Core.LoadCfg().Mode); } catch { }
                 SetTrayState(on);
+                string modePart = mode.Length > 0 ? (" · " + mode) : "";
+                SetStatus(on ? ("已联网" + modePart) : "未联网 · 需要认证", on ? Theme.Ok : Theme.Err);
+                SetStatusDetail("探针: " + detail + (ip.Length > 0 ? "；出口 IP: " + ip : ""));
             });
         }
 
@@ -1851,8 +2034,74 @@ namespace Sicau
             }
             if (lblHint != null)
                 lblHint.Text = trayMode
-                    ? "分钟（0 = 不复检）"
-                    : "分钟（不适用）";
+                    ? "分钟 · 0不复检"
+                    : "分钟 · 不适用";
+        }
+
+        // ------------------------------------------------ 更多菜单 / 热点状态
+        ContextMenuStrip BuildMoreMenu()
+        {
+            var m = new ContextMenuStrip();
+            StyleMenu(m);
+            m.Items.Add("打开配置目录", null, (s, e) => { try { Process.Start("explorer.exe", "\"" + Core.Dir + "\""); } catch { } });
+            m.Items.Add("复制日志", null, (s, e) => DoCopyLog());
+            m.Items.Add("清空日志", null, (s, e) => DoClearLog());
+            m.Items.Add("导出日志", null, (s, e) => DoExportLog());
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add("修复热点（需要管理员）", null, (s, e) => DoRepairHotspot());
+            m.Items.Add("换目录安装…", null, (s, e) => DoInstallTo());
+            m.Items.Add("卸载…", null, (s, e) => DoUninstall());
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add("检查更新", null, (s, e) => TrayCheckUpdate());
+            m.Items.Add("关于", null, (s, e) => ShowAbout());
+            return m;
+        }
+
+        void ShowMoreMenu()
+        {
+            if (moreMenu == null || btnMore == null) return;
+            moreMenu.Show(btnMore, new Point(0, btnMore.Height + Theme.Px(4)));
+        }
+
+        void StyleMenu(ContextMenuStrip m)
+        {
+            if (m == null) return;
+            m.ShowImageMargin = false;
+            m.ShowCheckMargin = false;
+            m.Renderer = new Win11MenuRenderer();
+            m.BackColor = Theme.CardSolid;
+            m.ForeColor = Theme.Ink;
+            m.Font = Fonts.UI;
+            m.Padding = new Padding(0, 4, 0, 4);
+            foreach (ToolStripItem it in m.Items)
+            {
+                it.ForeColor = Theme.Ink;
+                ToolStripMenuItem mi = it as ToolStripMenuItem;
+                if (mi != null) mi.Padding = new Padding(6, 3, 6, 3);
+            }
+        }
+
+        void RestyleMoreMenu()
+        {
+            StyleMenu(moreMenu);
+            StyleMenu(trayMenu);
+            if (moreMenu != null) moreMenu.Invalidate();
+            if (trayMenu != null) trayMenu.Invalidate();
+        }
+
+        /// <summary>更新热点卡片标题旁的状态胶囊: On/Off/空(未知)。</summary>
+        void SetHotspotState(string state)
+        {
+            if (lblHotspotState == null) return;
+            if (InvokeRequired) { try { BeginInvoke(new Action(() => SetHotspotState(state))); } catch { } return; }
+            string s = (state ?? "").Trim();
+            lastHotspotState = s;
+            if (s.Equals("On", StringComparison.OrdinalIgnoreCase) || s.Equals("已开启", StringComparison.Ordinal))
+                lblHotspotState.SetBadge("已开启", BadgeKind.Ok);
+            else if (s.Equals("Off", StringComparison.OrdinalIgnoreCase) || s.Equals("已关闭", StringComparison.Ordinal))
+                lblHotspotState.SetBadge("已关闭", BadgeKind.Neutral);
+            else
+                lblHotspotState.SetBadge("状态未知", BadgeKind.Neutral);
         }
 
         void BuildTray()
@@ -1864,7 +2113,9 @@ namespace Sicau
                 tray.Text = "校园网自动认证 · 未连上";
                 tray.Visible = true;
 
-                var menu = new ContextMenuStrip();
+                trayMenu = new ContextMenuStrip();
+                var menu = trayMenu;
+                StyleMenu(menu);
                 menu.Items.Add("显示窗口", null, (s, e) => RestoreWindow());
                 menu.Items.Add(new ToolStripSeparator());
                 menu.Items.Add("立即认证", null, (s, e) => { RestoreWindow(); DoAuthAsync(false); });
@@ -2128,11 +2379,112 @@ namespace Sicau
         {
             if (InvokeRequired) { BeginInvoke(new Action(() => SetStatus(text, color))); return; }
             lastStatusColor = color;
-            lblStatus.Text = "●  " + text;
-            lblStatus.ForeColor = color;
-            // 状态行是 AutoSize，窄窗口下长状态（"认证中… 正在连接 portal.sicau.edu.cn"）
-            // 会被右边裁掉 → 悬停给全文。
-            if (tips != null) tips.SetToolTip(lblStatus, text);
+            lastStatusText = text == null ? "" : text;
+            BadgeKind kind = BadgeKind.Neutral;
+            if (color == Theme.Ok) kind = BadgeKind.Ok;
+            else if (color == Theme.Err) kind = BadgeKind.Err;
+            else if (color == Theme.Warn) kind = BadgeKind.Warn;
+            if (lblStatus != null) lblStatus.SetBadge(lastStatusText, kind);
+            if (tips != null)
+                tips.SetToolTip(lblStatus, lastStatusText + (lastStatusDetail.Length > 0 ? "\r\n" + lastStatusDetail : ""));
+        }
+
+        void SetStatusDetail(string detail)
+        {
+            if (InvokeRequired) { BeginInvoke(new Action(() => SetStatusDetail(detail))); return; }
+            lastStatusDetail = detail == null ? "" : detail;
+            if (tips != null)
+                tips.SetToolTip(lblStatus, lastStatusText + (lastStatusDetail.Length > 0 ? "\r\n" + lastStatusDetail : ""));
+        }
+
+        void ResetLogFilter()
+        {
+            logFilter = "";
+            logLevelIdx = 0;
+            if (txtLogSearch != null) txtLogSearch.Text = "";
+            if (cboLogLevel != null) cboLogLevel.SelectedIndex = 0;
+            RenderLog(true);
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        const int EM_GETFIRSTVISIBLELINE = 0xCE;
+        const int EM_GETLINECOUNT = 0xBA;
+        const int EM_LINESCROLL = 0xB6;
+
+        /// <summary>把 RichTextBox 的滚动位置同步到自绘滚动条。</summary>
+        void SyncLogScroll()
+        {
+            try
+            {
+                if (txtLog == null || logScroll == null || !txtLog.IsHandleCreated) return;
+                int total = (int)SendMessage(txtLog.Handle, EM_GETLINECOUNT, IntPtr.Zero, IntPtr.Zero);
+                int lineH = Math.Max(1, txtLog.Font.Height);
+                int visible = Math.Max(1, txtLog.ClientSize.Height / lineH);
+                int first = (int)SendMessage(txtLog.Handle, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero);
+                logScroll.LargeChange = visible;
+                logScroll.Maximum = Math.Max(0, total - visible);
+                logScroll.Value = Math.Max(0, Math.Min(first, logScroll.Maximum));
+                logScroll.Invalidate();
+            }
+            catch { }
+        }
+
+        /// <summary>拖动自绘滚动条时滚动 RichTextBox。</summary>
+        void ScrollLogTo(int target)
+        {
+            try
+            {
+                if (txtLog == null || !txtLog.IsHandleCreated) return;
+                int cur = (int)SendMessage(txtLog.Handle, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero);
+                int delta = target - cur;
+                if (delta != 0) SendMessage(txtLog.Handle, EM_LINESCROLL, IntPtr.Zero, new IntPtr(delta));
+                SyncLogScroll();
+            }
+            catch { }
+        }
+
+        /// <summary>日志区内的滚轮: 光标停在日志正文或自绘滚动条上就滚动, 不要求控件有焦点。</summary>
+        public bool PreFilterMessage(ref Message m)
+        {
+            if (m.Msg == 0x020A && txtLog != null && txtLog.IsHandleCreated)
+            {
+                try
+                {
+                    Point pt = Cursor.Position;
+                    Rectangle logRect = txtLog.RectangleToScreen(txtLog.ClientRectangle);
+                    Rectangle sbRect = Rectangle.Empty;
+                    if (logScroll != null && logScroll.IsHandleCreated)
+                        sbRect = logScroll.RectangleToScreen(logScroll.ClientRectangle);
+                    if (logRect.Contains(pt) || (sbRect.Width > 0 && sbRect.Contains(pt)))
+                    {
+                        int delta = (short)((long)m.WParam.ToInt64() >> 16);
+                        if (delta != 0)
+                        {
+                            ScrollLogBy(delta > 0 ? -3 : 3);
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        void ScrollLogBy(int lines)
+        {
+            try
+            {
+                if (txtLog == null || !txtLog.IsHandleCreated) return;
+                int total = (int)SendMessage(txtLog.Handle, EM_GETLINECOUNT, IntPtr.Zero, IntPtr.Zero);
+                int lineH = Math.Max(1, txtLog.Font.Height);
+                int visible = Math.Max(1, txtLog.ClientSize.Height / lineH);
+                int max = Math.Max(0, total - visible);
+                int first = (int)SendMessage(txtLog.Handle, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero);
+                int target = Math.Max(0, Math.Min(max, first + lines));
+                if (target != first) ScrollLogTo(target);
+            }
+            catch { }
         }
 
         void AppendLog(string line)
@@ -2143,35 +2495,65 @@ namespace Sicau
             if (lblLogEmpty != null && lblLogEmpty.Visible) lblLogEmpty.Visible = false;
         }
 
-        /// <summary>按当前筛选词重画日志区: 命中的行整行高亮, 其余照常显示。</summary>
-        void RenderLog()
+        /// <summary>按筛选词与级别重画日志区: 命中行高亮, WARN/ERROR 按级别着色。</summary>
+        void RenderLog(bool resetView = false)
         {
-            if (InvokeRequired) { BeginInvoke(new Action(RenderLog)); return; }
+            if (InvokeRequired) { BeginInvoke(new Action(() => RenderLog(resetView))); return; }
+            int oldFirst = 0;
+            bool wasAtBottom = true;
             try
             {
+                if (txtLog.IsHandleCreated)
+                {
+                    int total0 = (int)SendMessage(txtLog.Handle, EM_GETLINECOUNT, IntPtr.Zero, IntPtr.Zero);
+                    int lineH0 = Math.Max(1, txtLog.Font.Height);
+                    int vis0 = Math.Max(1, txtLog.ClientSize.Height / lineH0);
+                    int first0 = (int)SendMessage(txtLog.Handle, EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero);
+                    oldFirst = first0;
+                    wasAtBottom = first0 >= Math.Max(0, total0 - vis0) - 1;
+                }
                 txtLog.SuspendLayout();
                 txtLog.Clear();
                 bool any = false;
+                int shown = 0;
                 foreach (string line in allLogLines)
                 {
                     bool hit = logFilter.Length > 0
                         && line.IndexOf(logFilter, StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (logFilter.Length > 0 && !hit) continue;   // 有筛选词时只显示命中的行
+                    if (logFilter.Length > 0 && !hit) continue;
+                    if (logLevelIdx == 1 && line.IndexOf("[INFO]", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (logLevelIdx == 2
+                        && line.IndexOf("[WARN]", StringComparison.OrdinalIgnoreCase) < 0
+                        && line.IndexOf("[ERROR]", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (logLevelIdx == 3 && line.IndexOf("[ERROR]", StringComparison.OrdinalIgnoreCase) < 0) continue;
                     any = true;
+                    shown++;
                     txtLog.SelectionStart = txtLog.TextLength;
                     txtLog.SelectionLength = 0;
-                    txtLog.SelectionColor = hit ? Theme.Ok : Theme.Ink;
+                    Color lineColor = Theme.Ink;
+                    if (line.IndexOf("[ERROR]", StringComparison.OrdinalIgnoreCase) >= 0) lineColor = Theme.Err;
+                    else if (line.IndexOf("[WARN]", StringComparison.OrdinalIgnoreCase) >= 0) lineColor = Theme.Warn;
+                    txtLog.SelectionColor = hit ? Theme.Ok : lineColor;
                     txtLog.SelectedText = line + Environment.NewLine;
                 }
                 txtLog.SelectionColor = Theme.Ink;
                 txtLog.ResumeLayout();
                 if (lblLogEmpty != null)
-                    lblLogEmpty.Text = logFilter.Length > 0 && !any
-                        ? "没有匹配「" + logFilter + "」的日志"
+                    lblLogEmpty.Text = (logFilter.Length > 0 || logLevelIdx > 0) && !any
+                        ? "没有匹配的日志"
                         : "暂无记录，点「认证」开始";
                 if (lblLogEmpty != null) lblLogEmpty.Visible = !any;
-                // 筛选后滚到底部, 跟原来的"新日志在下面"一致
-                if (any) { txtLog.SelectionStart = txtLog.TextLength; txtLog.ScrollToCaret(); }
+                if (lblLogCount != null)
+                    lblLogCount.Text = (logFilter.Length > 0 || logLevelIdx > 0)
+                        ? ("匹配 " + shown + " / " + allLogLines.Count + " 行")
+                        : (allLogLines.Count + " 行");
+                if (any)
+                {
+                    if (resetView) ScrollLogTo(0);
+                    else if (wasAtBottom) { txtLog.SelectionStart = txtLog.TextLength; txtLog.ScrollToCaret(); }
+                    else ScrollLogTo(oldFirst);
+                }
+                SyncLogScroll();
             }
             catch { }
         }
@@ -2211,9 +2593,6 @@ namespace Sicau
             btnHotOn.Enabled = !b;
             btnHotOff.Enabled = !b;
             btnHotStatus.Enabled = !b;
-            btnInstall.Enabled = !b;
-            btnUninstall.Enabled = !b;
-            btnRepair.Enabled = !b;
             Cursor = b ? Cursors.WaitCursor : Cursors.Default;
         }
 
@@ -2355,6 +2734,7 @@ namespace Sicau
                 string ssid, pass, band, state, why;
                 int clients;
                 bool ok = Core.GetHotspotInfo(out ssid, out pass, out band, out state, out clients, out why);
+                SetHotspotState("");
                 if (!ok)
                 {
                     AppendLog("读不到热点配置。原因: " + why);
@@ -2374,7 +2754,7 @@ namespace Sicau
                             }));
                         }
                         catch { }
-                        AppendLog("这台机器还没设置过热点，已按下述值填好：名称 " + dn + "，密码 " + dp);
+                        AppendLog("这台机器还没设置过热点，已自动填好名称 " + dn + " 和密码（密码不写日志，界面里可见）");
                         AppendLog("（点「保存」就写进系统生效；不需要热点可以把这两栏清空）");
                     }
                     AppendLog("（点「热点状态」可以重试一次；如果你刚在系统「设置」里改过热点名称或密码，"
@@ -2393,6 +2773,7 @@ namespace Sicau
                         // 一保存就会把系统频段"纠正"回去, 用户会以为被重置了
                         int bi = BandIndexOfSystem(band);
                         if (bi >= 0) cboBand.SelectedIndex = bi;
+                        SetHotspotState(state);
                     }));
                 }
                 catch { }
@@ -2432,13 +2813,13 @@ namespace Sicau
                 var r = MessageBox.Show(
                     "这个开关要改 Windows 的系统设置，需要管理员权限。\n\n" +
                     "要以管理员身份重新打开本程序吗？\n" +
-                    "（重新打开后再点一次「保存并应用」就生效）",
+                    "（重新打开后再点一次「保存」就生效）",
                     "需要管理员权限", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
                 if (r == DialogResult.Yes) RelaunchAsAdmin();
             }
             else
             {
-                SetStatus("开关需要管理员权限，点「保存并应用」可以重开一次", Theme.Err);
+                SetStatus("开关需要管理员权限，点「保存」可以重开一次", Theme.Err);
             }
         }
 
@@ -2479,7 +2860,7 @@ namespace Sicau
                 // 用户在 UAC 上点了"否", 会走到这里
                 AppendLog("没有提权: " + ex.Message);
                 MessageBox.Show("没有以管理员身份打开，这个开关就没法改。\n" +
-                                "想改的话：右键程序图标 →「以管理员身份运行」，再点「保存并应用」。",
+                                "想改的话：右键程序图标 →「以管理员身份运行」，再点「保存」。",
                                 "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
         }
@@ -2552,7 +2933,9 @@ namespace Sicau
             c.Password = txtPass.Text;
             if (c.UserId.Length == 0 || c.Password.Length == 0)
             {
-                MessageBox.Show("请先填写学号与密码，并点击「保存并应用」", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                SetStatus("请填写学号与密码", Theme.Warn);
+                SetStatusDetail("学号和密码都不能为空，填好后再点「认证」");
+                if (c.UserId.Length == 0) txtUser.Inner.Focus(); else txtPass.Inner.Focus();
                 return;
             }
             SetBusy(true);
@@ -2632,9 +3015,15 @@ namespace Sicau
                                   : "不通 —— 若手机已连上热点，问题多半出在 ICS 共享或上游网络"));
                     }
 
-                    if (action == "on") SetStatus("热点已开启", Theme.Ok);
-                    else if (action == "off") SetStatus("热点已关闭", Theme.InkDim);
-                    else SetStatus("热点状态已读取", Theme.InkDim);
+                    if (action == "on") { SetStatus("热点已开启", Theme.Ok); SetHotspotState("On"); }
+                    else if (action == "off") { SetStatus("热点已关闭", Theme.InkDim); SetHotspotState("Off"); }
+                    else
+                    {
+                        SetStatus("热点状态已读取", Theme.InkDim);
+                        string hsSsid, hsPass, hsBand, hsState, hsWhy; int hsClients;
+                        if (Core.GetHotspotInfo(out hsSsid, out hsPass, out hsBand, out hsState, out hsClients, out hsWhy))
+                            SetHotspotState(hsState);
+                    }
                 }
                 catch (Exception ex) { AppendLog("热点操作失败: " + ex.Message); SetStatus("热点操作失败：确认手机热点已打开", Theme.Err); }
                 finally { SetBusy(false); }
