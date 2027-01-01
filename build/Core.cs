@@ -57,7 +57,7 @@ namespace Sicau
     {
         public const string AppName = "SICAU-AutoLogin";
         /// <summary>版本号：只在「关于」和卸载列表里显示用。改版时同时改 build-win.ps1 的 $VER。</summary>
-        public const string AppVersion = "3.0";
+        public const string AppVersion = "3.0.1";
 
         // ---- 作者标识（用户要求在程序里带上自己的标识）----
         /// <summary>作者网名。</summary>
@@ -1781,13 +1781,29 @@ namespace Sicau
                 string lnk = AutostartLnk();
                 if (!File.Exists(lnk)) return "";
                 string target = ShortcutTarget(lnk);
-                if (string.IsNullOrEmpty(target) || File.Exists(target)) return "";
+                if (string.IsNullOrEmpty(target)) return "";
                 string me = CurrentExe();
                 if (string.IsNullOrEmpty(me) || !File.Exists(me)) return "";
                 if (string.Equals(target, me, StringComparison.OrdinalIgnoreCase)) return "";
+                bool targetExists = File.Exists(target);
+                if (targetExists)
+                {
+                    // 目标还在, 但如果是同目录下另一个 SICAU-win-*.exe (升级后手动运行了新版),
+                    // 说明自启还指着旧版本 —— 跟着当前运行的版本走。
+                    string tdir = Path.GetDirectoryName(target);
+                    string mdir = Path.GetDirectoryName(me);
+                    string tname = Path.GetFileName(target);
+                    string mname = Path.GetFileName(me);
+                    bool sameDir = string.Equals(tdir, mdir, StringComparison.OrdinalIgnoreCase);
+                    bool bothVersioned = tname.StartsWith("SICAU-win-", StringComparison.OrdinalIgnoreCase)
+                                      && mname.StartsWith("SICAU-win-", StringComparison.OrdinalIgnoreCase);
+                    if (!sameDir || !bothVersioned) return "";   // 指向别处的副本: 不动
+                }
                 string msg;
                 if (!EnableAutostart(me, LoadCfg().AutoHotspot, out msg))
                     return "开机自启已失效(原指向 " + target + "), 自动重写也失败了: " + msg;
+                if (targetExists)
+                    return "开机自启原本指向旧版本 " + target + ", 已自动改指到当前版本 " + me;
                 return "开机自启原本指向已不存在的 " + target + ", 已自动改指回 " + me;
             }
             catch { return ""; }
@@ -1801,9 +1817,26 @@ namespace Sicau
         {
             try
             {
+                // 老版本用过多个名字的计划任务, 包括 2.6 前留下的 SICAU-AutoLogin-Boot
+                string[] names = new string[] { TaskName, "SICAU-AutoLogin-Boot", "SICAU-AutoLogin" };
                 int code;
-                RunCmd("schtasks.exe", "/Query /TN \"" + TaskName + "\"", out code);
-                if (code == 0) RunCmd("schtasks.exe", "/Delete /TN \"" + TaskName + "\" /F", out code);
+                for (int i = 0; i < names.Length; i++)
+                {
+                    string n = names[i];
+                    if (string.IsNullOrEmpty(n)) continue;
+                    RunCmd("schtasks.exe", "/Query /TN \"" + n + "\"", out code);
+                    if (code == 0) RunCmd("schtasks.exe", "/Delete /TN \"" + n + "\" /F", out code);
+                }
+                // 老版本还在 HKCU Run 写过 SICAU-AutoLogin, 一并清掉; 现在只用启动文件夹快捷方式
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Run", true))
+                    {
+                        if (k != null && k.GetValue("SICAU-AutoLogin") != null)
+                            k.DeleteValue("SICAU-AutoLogin", false);
+                    }
+                }
+                catch { }
             }
             catch { }
         }
